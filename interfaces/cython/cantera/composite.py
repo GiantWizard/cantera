@@ -274,6 +274,11 @@ class Quantity:
         436.03320
         >>> q3.P
         101325.0
+
+    The total energy, enthalpy, entropy, or volume is conserved for each of these
+    properties included in the property pair. Temperature or pressure can only be held
+    constant if the quantities being combined have the same value for that property;
+    otherwise, a `ValueError` is raised.
     """
     __slots__ = ("state", "_phase", "_id", "mass", "constant", "_weakref_proxy")
 
@@ -292,6 +297,7 @@ class Quantity:
     # `@property` declaration would.
     Y: _Array
     basis: _Basis
+    T: float
     P: float
 
     def __init__(
@@ -441,29 +447,42 @@ class Quantity:
                 "Cannot add Quantities with different "
                 f"constant values. {self.constant} != {other.constant}")
 
+        # Intensive properties can only be held constant if they are initially equal
+        for symbol, name in (("T", "temperature"), ("P", "pressure")):
+            if symbol in self.constant:
+                x1, x2 = getattr(self, symbol), getattr(other, symbol)
+                if 2 * abs(x1 - x2) / (x1 + x2) > 1.0e-7:
+                    raise ValueError(
+                        f"Cannot add Quantities at constant {name} when "
+                        f"{name} is not equal ({x1} != {x2})")
+
         m = self.mass + other.mass
         Y = (self.Y * self.mass + other.Y * other.mass)
-        if self.constant == 'UV':
+        # Total amount, in the units used for specific properties: [kg] or [kmol]
+        n = m if self.basis == "mass" else self.moles + other.moles
+
+        if self.constant == "UV":
             U = self.int_energy + other.int_energy
             V = self.volume + other.volume
-            if self.basis == 'mass':
-                self._phase.UVY = U / m, V / m, Y
-            else:
-                n = self.moles + other.moles
-                self._phase.UVY = U / n, V / n, Y
-        else:  # self.constant == 'HP'
-            dp_rel = 2 * abs(self.P - other.P) / (self.P + other.P)
-            if dp_rel > 1.0e-7:
-                raise ValueError(
-                    'Cannot add Quantities at constant pressure when '
-                    f'pressure is not equal ({self.P} != {other.P})')
-
+            self._phase.UVY = U / n, V / n, Y
+        elif self.constant == "HP":
             H = self.enthalpy + other.enthalpy
-            if self.basis == 'mass':
-                self._phase.HPY = H / m, None, Y
-            else:
-                n = self.moles + other.moles
-                self._phase.HPY = H / n, None, Y
+            self._phase.HPY = H / n, self.P, Y
+        elif self.constant == "SP":
+            S = self.entropy + other.entropy
+            self._phase.SPY = S / n, self.P, Y
+        elif self.constant == "SV":
+            S = self.entropy + other.entropy
+            V = self.volume + other.volume
+            self._phase.SVY = S / n, V / n, Y
+        elif self.constant == "TP":
+            self._phase.TPY = self.T, self.P, Y
+        elif self.constant == "TV":
+            V = self.volume + other.volume
+            self._phase.TDY = self.T, n / V, Y
+        else:
+            raise ValueError(f"Constant {self.constant} is invalid. "
+                             "Must be one of 'TP','TV','HP','SP','SV', or 'UV'")
 
         self.state = self._phase.state
         self.mass = m
@@ -641,7 +660,6 @@ class Quantity:
     elemental_mole_fraction: _Callable[..., float]
     mass_fraction_dict: _Callable[..., dict[str, float]]
     mole_fraction_dict: _Callable[..., dict[str, float]]
-    T: float
     density: float
     density_mass: float
     density_mole: float

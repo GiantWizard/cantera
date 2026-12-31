@@ -2233,6 +2233,51 @@ class TestQuantity:
         with pytest.raises(ValueError, match="pressure is not equal"):
             q1 + q2
 
+    @pytest.mark.parametrize("basis", ["mass", "molar"])
+    @pytest.mark.parametrize("constant", ["TP", "TV", "HP", "SP", "SV", "UV"])
+    def test_add_constant(self, constant, basis):
+        # Use different values for the properties that are not being held constant
+        T2 = 300 if "T" in constant else 900
+        P2 = 101325 if "P" in constant else 3e5
+        q1 = ct.Quantity(self.gas, mass=5, constant=constant)
+        q2 = ct.Quantity(self.gas, mass=2, constant=constant)
+        q2.TPX = T2, P2, "CH4:1.0"
+        q1.basis = q2.basis = basis
+
+        q3 = q1 + q2
+        assert q3.constant == constant
+        assert q3.mass == approx(q1.mass + q2.mass)
+        assert q3.Y * q3.mass == approx(q1.Y * q1.mass + q2.Y * q2.mass)
+        for prop in constant:
+            if prop in "TP":
+                assert getattr(q3, prop) == approx(getattr(q1, prop))
+            else:
+                assert getattr(q3, prop) == approx(getattr(q1, prop)
+                                                   + getattr(q2, prop))
+
+    @pytest.mark.parametrize("constant, name",
+        [("TP", "temperature"), ("TV", "temperature"),
+         ("TP", "pressure"), ("SP", "pressure"), ("HP", "pressure")])
+    def test_add_unequal_intensive(self, constant, name):
+        q1 = ct.Quantity(self.gas, mass=5, constant=constant)
+        q2 = ct.Quantity(self.gas, mass=2, constant=constant)
+        if name == "temperature":
+            q2.TP = 900, q1.P
+        else:
+            q2.TP = q1.T, 3e5
+        state = q1.state.copy()
+        with pytest.raises(ValueError, match=f"{name} is not equal"):
+            q1 += q2
+        assert q1.mass == 5
+        assert q1.state == approx(state)
+
+    def test_add_invalid_constant(self):
+        q1 = ct.Quantity(self.gas)
+        q2 = ct.Quantity(self.gas)
+        q1.constant = q2.constant = "XY"
+        with pytest.raises(ValueError, match="Constant XY is invalid"):
+            q1 += q2
+
     def test_equilibrate(self):
         self.gas.TPX = 300, 101325, 'CH4:1.0, O2:0.2, N2:1.0'
         q1 = ct.Quantity(self.gas)
