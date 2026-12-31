@@ -841,30 +841,20 @@ int MixtureFugacityTP::solveCubic(double T, double pres, double a, double b,
         disc = 0.0;
     }
 
-    //check if y = h
-    if (!tripleRoot && fabs(fabs(h) - fabs(yN)) < 1.0E-10) {
-        if (disc > 1e-10) {
-            throw CanteraError("MixtureFugacityTP::solveCubic",
-                "value of yN and h are too high, unrealistic roots may be obtained");
-        }
-        disc = 0.0;
-    }
-
-    if (disc < -1e-14) {
-        // disc<0 then we have three distinct roots.
+    // The number of distinct real roots depends only on the sign of the discriminant.
+    // The discriminant is dimensional, with units of (molar volume)^6, so comparing it
+    // to a fixed absolute tolerance would misclassify the roots at small molar volumes.
+    if (disc < 0.0) {
+        // Three distinct real roots
         nSolnValues = 3;
-    } else if (tripleRoot) {
-        // At the critical point, the cubic has one distinct real root with
-        // multiplicity three. Report one usable root since there is no
-        // meaningful liquid/gas branch distinction.
+    } else if (disc > 0.0 || tripleRoot) {
+        // One real root. At the critical point, this root has multiplicity three.
+        // Report one usable root since there is no meaningful liquid/gas branch
+        // distinction.
         nSolnValues = 1;
-    } else if (fabs(disc) < 1e-14) {
-        // disc=0 then we have two distinct roots (third one is repeated root)
+    } else {
+        // Two distinct real roots, one of which is a repeated root
         nSolnValues = 2;
-        // We are here as p goes to zero.
-    } else if (disc > 1e-14) {
-        // disc> 0 then we have one real root.
-        nSolnValues = 1;
     }
 
     double tmp;
@@ -896,7 +886,8 @@ int MixtureFugacityTP::solveCubic(double T, double pres, double a, double b,
         Vroot[2] = 0.0;
     } else if (disc < 0.0) {
         // Three real roots alpha, beta, gamma are obtained.
-        double val = acos(-yN / h);
+        // Roundoff can make the magnitude of the ratio slightly larger than 1
+        double val = acos(std::clamp(-yN / h, -1.0, 1.0));
         double theta = val / 3.0;
         double twoThirdPi = 2. * Pi / 3.;
         double alpha = xN + 2. * delta * cos(theta);
@@ -919,33 +910,17 @@ int MixtureFugacityTP::solveCubic(double T, double pres, double a, double b,
             }
         }
     } else if (disc == 0.0) {
-        //Three equal roots are obtained, that is, alpha = beta = gamma
         if (tripleRoot) {
-            // yN = 0.0 and h = 0 (that is, disc = 0)
+            // Three equal roots: yN = 0 and h = 0
             Vroot[0] = xN;
+        } else if (yN > 0.0) {
+            Vroot[0] = xN - 2.0*delta; // liquid phase root
+            Vroot[1] = xN + delta;
         } else {
-            // h and yN need to figure out whether delta^3 is positive or negative
-            if (yN > 0.0) {
-                tmp = cbrt(yN / (2 * an));
-                // In this case, tmp and delta must be equal.
-                if (fabs(tmp - delta) > 1.0E-9) {
-                    throw CanteraError("MixtureFugacityTP::solveCubic",
-                        "Inconsistency in solver: solver is ill-conditioned.");
-                }
-                Vroot[1] = xN + delta;
-                Vroot[0] = xN - 2.0*delta; // liquid phase root
-            } else {
-                tmp = cbrt(yN / (2 * an));
-                // In this case, tmp and delta have equal magnitudes and
-                // opposite signs.
-                if (fabs(tmp + delta) > 1.0E-9) {
-                    throw CanteraError("MixtureFugacityTP::solveCubic",
-                        "Inconsistency in solver: solver is ill-conditioned.");
-                }
-                delta = -delta;
-                Vroot[0] = xN + delta;
-                Vroot[1] = xN - 2.0*delta; // gas phase root
-            }
+            // Negative delta indicates that the distinct root is the gas phase root
+            delta = -delta;
+            Vroot[0] = xN + delta;
+            Vroot[1] = xN - 2.0*delta; // gas phase root
         }
     }
 

@@ -2087,6 +2087,39 @@ class TestSpeciesThermo:
             assert st.h(T) == approx(st2.h(T))
             assert st.s(T) == approx(st2.s(T))
 
+@pytest.mark.parametrize("T, P", [
+    (271.8109054527264, 19614005.835764904),  # state reported in GitHub issue #1699
+    (250.30015007503752, 30796165.06877866),  # small positive discriminant
+    (250.35017508754376, 30771154.647769906),  # small negative discriminant
+])
+def test_cubic_solver_near_repeated_root(T, P):
+    # Along a line in T-P space, the cubic equation for the molar volume of
+    # supercritical H2 has a nearly-repeated, non-physical root
+    yaml = """
+    phases:
+    - name: H2-RK
+      thermo: Redlich-Kwong
+      species: [H2]
+    species:
+    - name: H2
+      composition: {H: 2}
+      thermo: {model: constant-cp}
+      equation-of-state:
+        model: Redlich-Kwong
+        units: {length: m, pressure: Pa, quantity: mol}
+        a: 0.14470695468544512
+        b: 1.8439567747927248e-05
+    """
+    gas = ct.Solution(yaml=yaml)
+    a = 0.14470695468544512e6  # [Pa*m^6/kmol^2*K^0.5]
+    b = 1.8439567747927248e-02  # [m^3/kmol]
+    gas.TP = T, P
+    v = gas.volume_mole
+    assert v > b
+    assert (ct.gas_constant * T / (v - b) - a / (T**0.5 * v * (v + b))
+            == approx(P, rel=1e-8))
+    assert gas.P == approx(P, rel=1e-8)
+
 def test_null_species_thermo():
     # Some species don't use a SpeciesThermoInterp object
     liq = ct.Solution('debye-huckel-all.yaml', 'debye-huckel-B-dot-ak-IAPWS')
