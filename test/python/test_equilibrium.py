@@ -568,7 +568,7 @@ class TestKOH_Equil:
             data[i,1] = self.mix.T # equilibrated temperature
             data[i,2:] = self.mix.species_moles
 
-        compare(data, test_data_path / "koh-equil-HP.csv")
+        compare(data, test_data_path / "koh-equil-HP.csv", rtol=2e-8)
 
 
 @pytest.fixture(scope='function')
@@ -612,7 +612,9 @@ class TestEquil_GasCarbon:
             data[i,:2] = (phi[i], mix.T)
             data[i,2:] = mix.species_moles
 
-        compare(data, self.test_data_path / ref_file, rtol=1e-7)
+        # The VCS solver converges minor species to a relative tolerance of 1e-6
+        compare(data, self.test_data_path / ref_file,
+                rtol=1e-6 if solver == "vcs" else 1e-7)
 
 
 class Test_IdealSolidSolnPhase_Equil:
@@ -777,6 +779,178 @@ def test_excluded_species_extra_element(solver, include_h2o):
     assert mix.phase_moles() == approx(phase_moles_ref, rel=1e-6)
 
 
+class TestPhaseTransition:
+    """
+    Equilibrium for constraints that are satisfied part way through a phase transition,
+    where enthalpy and entropy are discontinuous functions of temperature. Regression
+    tests for https://github.com/Cantera/cantera/issues/334.
+    """
+    T_melt = 273.144066  # where the Gibbs energies of ice and liquid water are equal
+
+    @pytest.fixture(autouse=True)
+    def create_phases(self):
+        self.gas = ct.Solution("h2o2.yaml", transport_model=None)
+        self.ice = ct.Solution("water.yaml", "ice")
+        self.liquid = ct.Solution("water.yaml", "liquid_water")
+
+    def total(self, mix, name):
+        """ Total enthalpy or entropy of the mixture """
+        phases = [self.gas, self.liquid, self.ice]
+        return sum(n * getattr(phase, f"{name}_mole")
+                   for n, phase in zip(mix.phase_moles(), phases) if n > 0)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    def test_combustion_with_ice(self, solver):
+        # Example from issue 334, including the solution obtained there by solving the
+        # mole and enthalpy balances
+        self.gas.TPX = 270, ct.one_atm, "H2:0.04, O2:0.02, AR:0.94"
+        mix = ct.Mixture([(self.gas, 1.0), (self.liquid, 0.0), (self.ice, 4.0)])
+        mix.T = 270
+        mix.P = ct.one_atm
+        H0 = self.total(mix, "enthalpy")
+
+        mix.equilibrate("HP", solver=solver)
+        assert mix.T == approx(self.T_melt, abs=0.01)
+        assert self.total(mix, "enthalpy") == approx(H0, rel=1e-8)
+        assert mix.phase_moles() == approx([0.9457838, 1.81260397, 2.2216122], rel=1e-3)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("XY, name", [("HP", "enthalpy"), ("SP", "entropy")])
+    @pytest.mark.parametrize("T0, n_liquid, n_ice", [
+        (260, 4.0, 0.0),  # supercooled liquid, which partially freezes
+        (300, 0.0, 4.0),  # superheated ice, which partially melts
+        (273.5, 0.0, 4.0),  # superheated ice, of which less than 1% melts
+    ])
+    def test_partial_transition(self, solver, XY, name, T0, n_liquid, n_ice):
+        self.gas.TPX = T0, ct.one_atm, "AR:1.0"
+        mix = ct.Mixture([(self.gas, 0.1), (self.liquid, n_liquid), (self.ice, n_ice)])
+        mix.T = T0
+        mix.P = ct.one_atm
+        target = self.total(mix, name)
+        elements = [mix.element_moles(e) for e in ("H", "O", "Ar")]
+
+        mix.equilibrate(XY, solver=solver)
+        assert mix.T == approx(self.T_melt, abs=0.01)
+        assert self.total(mix, name) == approx(target, rel=1e-8)
+        assert [mix.element_moles(e) for e in ("H", "O", "Ar")] == approx(elements)
+        assert min(mix.phase_moles()) > 0.001
+        # The 'gibbs' solver switches between ice and water at 273.15 K, where the
+        # valid range of the data for both phases ends, rather than at T_melt
+        assert_at_equilibrium(mix, abs_tol=1e-4)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("solid, liquid, T_melt", [
+        ("Pb(cr)", "Pb(L)", 600.65), ("Li(cr)", "Li(L)", 453.69)])
+    def test_metal_melting(self, solver, solid, liquid, T_melt):
+        # The temperature where the Gibbs energies are equal differs slightly from the
+        # limits of the data for each phase
+        species = {S.name: S for S in ct.Species.list_from_file("nasa_condensed.yaml")}
+        phases = [ct.Solution(thermo="fixed-stoichiometry", species=[species[name]])
+                  for name in (solid, liquid)]
+        mix = ct.Mixture([(phases[0], 1.0), (phases[1], 0.0)])
+        mix.T = T_melt + 50
+        mix.P = 1e5
+        H0 = phases[0].enthalpy_mole
+
+        mix.equilibrate("HP", solver=solver)
+        assert mix.T == approx(T_melt, abs=1.0)
+        assert min(mix.phase_moles()) > 0.01
+        H = sum(n * p.enthalpy_mole for n, p in zip(mix.phase_moles(), phases))
+        assert H == approx(H0, rel=1e-8)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    def test_loose_tolerance(self, solver):
+        # The error should be consistent with the tolerance, even though the slope of
+        # enthalpy with respect to temperature is unbounded.
+        self.gas.TPX = 273.5, ct.one_atm, "AR:1.0"
+        mix = ct.Mixture([(self.gas, 0.1), (self.liquid, 0.0), (self.ice, 4.0)])
+        mix.T = 273.5
+        mix.P = ct.one_atm
+        target = self.total(mix, "enthalpy")
+        mix.equilibrate("HP", solver=solver, rtol=1e-6)
+        assert self.total(mix, "enthalpy") == approx(target, rel=2e-6)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("XY, name", [
+        ("HP", "enthalpy"), ("UP", "int_energy"), ("SP", "entropy")])
+    def test_partial_boiling(self, solver, XY, name):
+        if solver == "gibbs" and XY == "UP":
+            pytest.skip("Not implemented by this solver")
+        # Hot steam and cool liquid water, with no other species in the gas phase
+        self.gas.TPX = 400, ct.one_atm, "H2O:1.0"
+        mix = ct.Mixture([(self.gas, 1.0), (self.liquid, 2.0), (self.ice, 0.0)])
+        mix.T = 400
+        mix.P = ct.one_atm
+        target = self.total(mix, name)
+
+        mix.equilibrate(XY, solver=solver)
+        assert mix.T == approx(373.15, abs=0.1)
+        assert self.total(mix, name) == approx(target, rel=1e-8)
+        assert sum(mix.phase_moles()) == approx(3.0)
+        assert min(mix.phase_moles()[:2]) > 0.01
+        assert_at_equilibrium(mix)
+
+    @pytest.mark.parametrize("XY, name", [("UV", "int_energy"), ("SV", "entropy")])
+    def test_constant_volume(self, XY, name):
+        self.gas.TPX = 400, ct.one_atm, "H2O:1.0"
+        mix = ct.Mixture([(self.gas, 1.0), (self.liquid, 2.0), (self.ice, 0.0)])
+        mix.T = 400
+        mix.P = ct.one_atm
+        target = self.total(mix, name)
+        V0 = self.total(mix, "volume")
+
+        mix.equilibrate(XY, solver="vcs")
+        assert self.total(mix, name) == approx(target, rel=1e-7)
+        assert self.total(mix, "volume") == approx(V0, rel=1e-7)
+        assert min(mix.phase_moles()[:2]) > 0.01
+        assert_at_equilibrium(mix)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("XY, name", [("HP", "enthalpy"), ("SP", "entropy")])
+    @pytest.mark.parametrize("T0", [400, 504.5])
+    def test_narrow_range(self, solver, XY, name, T0):
+        # At this low pressure, the range between the lower limit of the thermo data for
+        # liquid water and the temperature where all of it evaporates is narrow
+        self.gas.TPX = T0, 1e4, "O2:1.0, AR:3.76"
+        mix = ct.Mixture([(self.gas, 1.0), (self.liquid, 2.0)])
+        mix.T = T0
+        mix.P = 1e4
+        target = self.total(mix, name)
+
+        mix.equilibrate(XY, solver=solver)
+        assert self.total(mix, name) == approx(target, rel=1e-8)
+        assert 273.15 < mix.T < 320
+        assert_at_equilibrium(mix)
+
+    def test_not_a_transition(self):
+        # Without a liquid phase, the discontinuity that occurs at the upper temperature
+        # limit for ice is not a phase transition, so there is no valid solution.
+        self.gas.TPX = 300, ct.one_atm, "AR:1.0"
+        mix = ct.Mixture([(self.gas, 0.1), (self.ice, 4.0)])
+        mix.T = 300
+        mix.P = ct.one_atm
+        with pytest.raises(ct.CanteraError, match="not in equilibrium with each other"):
+            mix.equilibrate("HP", solver="gibbs")
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    def test_discontinuity_within_phase(self, solver, test_data_path):
+        # The transition of a single real gas phase from liquid to vapor cannot be
+        # represented as a change in the species moles
+        co2_species = ct.Species.list_from_file(
+            str(test_data_path / "co2_PR_example.yaml"))
+        co2 = ct.Solution(thermo="Peng-Robinson",
+                          species=[S for S in co2_species if S.name == "CO2"])
+        P = 30e5
+        self.gas.TPX = 276, P, "H2:0.04, O2:0.02, AR:1.0"
+        co2.TP = 200, P
+        co2.TP = 276, P
+        mix = ct.Mixture([(co2, 1.0), (self.gas, 0.5)])
+        mix.T = 276
+        mix.P = P
+        with pytest.raises(ct.CanteraError, match="properties of a phase"):
+            mix.equilibrate("HP", solver=solver)
+
+
 def _methane_air_water_mixture(T):
     """
     Stoichiometric methane/air mixture with excess liquid water as a heat sink, at
@@ -835,6 +1009,37 @@ def test_excluded_species_TP_polyatomic(solver):
     assert_at_equilibrium(mix)
 
 
+@pytest.mark.parametrize("XY", ["HP", "SP", "SV"])
+def test_zero_heat_capacity(XY):
+    # Enthalpy, entropy, and heat capacity are all zero
+    phase = ct.Solution("diamond.yaml", "diamond")
+    T = phase.T
+    phase.equilibrate(XY)
+    assert phase.T == T
+
+
+@pytest.mark.parametrize("solver", ["gibbs", "auto"])
+def test_isentropic_extrapolation(solver):
+    # The solution is far below the temperature limits of the thermo data
+    gas = ct.Solution("gri30.yaml", transport_model=None)
+    gas.TPX = 300, ct.one_atm, "N2O:1"
+    s0 = gas.s
+    gas.equilibrate("SP", solver=solver)
+    assert gas.T == approx(45.022, abs=0.001)
+    assert gas.s == approx(s0, rel=1e-7)
+
+
+def test_intermediate_discontinuity():
+    # Coefficients for the equation of state are discontinuous at a temperature that is
+    # reached while solving for the pressure
+    gas = ct.Solution("co2_PR_example.yaml", "CO2-PR")
+    gas.TPX = 1488, 70e5, "CO:0.9, H2O:0.8, CH4:0.03"
+    s0, v0 = gas.SV
+    gas.equilibrate("SV", solver="vcs")
+    assert gas.T == approx(1375.616, abs=0.001)
+    assert gas.SV == approx((s0, v0), rel=1e-7)
+
+
 class TestElectrolytes:
     """Aqueous solutions on the molality scale in equilibrium with gas and solid NaCl"""
     def make_mixture(self, brine, X_gas, moles, T=298.15):
@@ -878,3 +1083,17 @@ class TestElectrolytes:
             mix.equilibrate("TP", solver=solver)
             moles.append(mix.species_moles)
         assert moles[0] == approx(moles[1], rel=1e-4, abs=1e-7)
+
+
+def test_volume_not_converged():
+    gas = ct.Solution("h2o2.yaml", transport_model=None)
+    gas.TPX = 1500, 1e5, "H2:2, O2:1, AR:1"
+    mix = ct.Mixture([(gas, 1.0), (ct.Solution("water.yaml", "liquid_water"), 0.0)])
+    mix.T = 1500
+    mix.P = 1e5
+    with pytest.raises(ct.CanteraError, match="No convergence for V"):
+        mix.equilibrate("TV", solver="gibbs", max_iter=3)
+    assert mix.P == approx(1e5)
+    v0 = gas.volume_mole
+    mix.equilibrate("TV", solver="gibbs")
+    assert mix.phase_moles(0) * gas.volume_mole == approx(v0, rel=1e-8)

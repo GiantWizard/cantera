@@ -210,6 +210,13 @@ public:
                        int maxsteps = VCS_MAXSTEPS, int logLevel = -99);
 
 protected:
+    //! Find the temperature where the equilibrium state has the specified enthalpy,
+    //! internal energy, or entropy. Shared implementation of equilibrate_HP() and
+    //! equilibrate_SP(), where the arguments are described.
+    int searchTemperature(int XY, double target, double Tlow, double Thigh,
+                          int estimateEquil, int printLvl, double err, int maxsteps,
+                          int loglevel);
+
     //! Pointer to the MultiPhase mixture that will be equilibrated.
     /*!
      *  Equilibrium solutions will be returned via this variable.

@@ -7,6 +7,7 @@
 // at https://cantera.org/license.txt for license and copyright information.
 
 #include "cantera/equil/vcs_MultiPhaseEquil.h"
+#include "cantera/equil/TemperatureSearch.h"
 #include "cantera/equil/vcs_VolPhase.h"
 #include "cantera/base/stringUtils.h"
 #include "cantera/thermo/speciesThermoTypes.h"
@@ -44,27 +45,42 @@ int vcs_MultiPhaseEquil::equilibrate_TV(int XY, double xtarget, int estimateEqui
     double Tlow = 0.5 * m_mix->minTemp();
     double Thigh = 2.0 * m_mix->maxTemp();
     int printLvlSub = std::max(0, printLvl - 1);
+    bool failed = false; // Solution at the previous pressure failed
+    double bestErr = BigNumber;
+    int bestIter = 0;
     for (int n = 0; n < maxiter; n++) {
         double Pnow = m_mix->pressure();
 
-        switch (XY) {
-        case TV:
-            iSuccess = equilibrate_TP(strt, printLvlSub, err, maxsteps, loglevel);
-            break;
-        case HV:
-            iSuccess = equilibrate_HP(xtarget, HP, Tlow, Thigh, strt,
-                                      printLvlSub, err, maxsteps, loglevel);
-            break;
-        case UV:
-            iSuccess = equilibrate_HP(xtarget, UP, Tlow, Thigh, strt,
-                                      printLvlSub, err, maxsteps, loglevel);
-            break;
-        case SV:
-            iSuccess = equilibrate_SP(xtarget, Tlow, Thigh, strt,
-                                      printLvlSub, err, maxsteps, loglevel);
-            break;
-        default:
-            break;
+        try {
+            // Use a smaller tolerance to solve for the temperature, so that errors in
+            // the volume do not prevent convergence of the pressure
+            switch (XY) {
+            case TV:
+                iSuccess = equilibrate_TP(strt, printLvlSub, err, maxsteps, loglevel);
+                break;
+            case HV:
+                iSuccess = equilibrate_HP(xtarget, HP, Tlow, Thigh, strt,
+                                          printLvlSub, 0.1 * err, maxsteps, loglevel);
+                break;
+            case UV:
+                iSuccess = equilibrate_HP(xtarget, UP, Tlow, Thigh, strt,
+                                          printLvlSub, 0.1 * err, maxsteps, loglevel);
+                break;
+            case SV:
+                iSuccess = equilibrate_SP(xtarget, Tlow, Thigh, strt,
+                                          printLvlSub, 0.1 * err, maxsteps, loglevel);
+                break;
+            default:
+                break;
+            }
+            failed = false;
+        } catch (const CanteraError&) {
+            // The mixture can be within a discontinuity of the thermo data that does
+            // not affect the solution. Continue once from the closest state.
+            if (failed) {
+                throw;
+            }
+            failed = true;
         }
         strt = false;
         double Vnow = m_mix->volume();
@@ -82,8 +98,14 @@ int vcs_MultiPhaseEquil::equilibrate_TV(int XY, double xtarget, int estimateEqui
         }
 
         double Verr = fabs((Vtarget - Vnow)/Vtarget);
-        if (Verr < err) {
+        if (Verr < err && !failed) {
             return iSuccess;
+        }
+        if (Verr < bestErr) {
+            bestErr = Verr;
+            bestIter = n;
+        } else if (n - bestIter > 20) {
+            break; // No progress
         }
         double Pnew;
         // find dV/dP
@@ -122,237 +144,82 @@ int vcs_MultiPhaseEquil::equilibrate_HP(double Htarget, int XY, double Tlow,
     double Thigh, int estimateEquil, int printLvl, double err, int maxsteps,
     int loglevel)
 {
-    int maxiter = 100;
-    int iSuccess;
     if (XY != HP && XY != UP) {
         throw CanteraError("vcs_MultiPhaseEquil::equilibrate_HP",
                            "Wrong XP", XY);
     }
-    int strt = estimateEquil;
-
-    // Lower bound on T. This will change as we progress in the calculation
-    if (Tlow <= 0.0) {
-        Tlow = 0.5 * m_mix->minTemp();
-    }
-    // Upper bound on T. This will change as we progress in the calculation
-    if (Thigh <= 0.0 || Thigh > 1.0E6) {
-        Thigh = 2.0 * m_mix->maxTemp();
-    }
-
-    double cpb = 1.0;
-    double Hlow = Undef;
-    double Hhigh = Undef;
-    double Tnow = m_mix->temperature();
-    int printLvlSub = std::max(printLvl - 1, 0);
-
-    for (int n = 0; n < maxiter; n++) {
-        // start with a loose error tolerance, but tighten it as we get
-        // close to the final temperature
-        try {
-            Tnow = m_mix->temperature();
-            iSuccess = equilibrate_TP(strt, printLvlSub, err, maxsteps, loglevel);
-            strt = 0;
-            double Hnow = (XY == UP) ? m_mix->IntEnergy() : m_mix->enthalpy();
-            double pmoles[10];
-            pmoles[0] = m_mix->phaseMoles(0);
-            double Tmoles = pmoles[0];
-            double HperMole = Hnow/Tmoles;
-            if (printLvl > 0) {
-                plogf("T = %g, Hnow = %g ,Tmoles = %g,  HperMole = %g\n",
-                      Tnow, Hnow, Tmoles, HperMole);
-            }
-
-            // the equilibrium enthalpy monotonically increases with T;
-            // if the current value is below the target, then we know the
-            // current temperature is too low. Set the lower bounds.
-            if (Hnow < Htarget) {
-                if (Tnow > Tlow) {
-                    Tlow = Tnow;
-                    Hlow = Hnow;
-                }
-            } else {
-                // the current enthalpy is greater than the target; therefore
-                // the current temperature is too high. Set the high bounds.
-                if (Tnow < Thigh) {
-                    Thigh = Tnow;
-                    Hhigh = Hnow;
-                }
-            }
-            double dT;
-            if (Hlow != Undef && Hhigh != Undef) {
-                cpb = (Hhigh - Hlow)/(Thigh - Tlow);
-                dT = (Htarget - Hnow)/cpb;
-                double dTa = fabs(dT);
-                double dTmax = 0.5*fabs(Thigh - Tlow);
-                if (dTa > dTmax) {
-                    dT *= dTmax/dTa;
-                }
-            } else {
-                double Tnew = sqrt(Tlow*Thigh);
-                dT = clip(Tnew - Tnow, -200.0, 200.0);
-            }
-            double acpb = std::max(fabs(cpb), 1.0E-6);
-            double denom = std::max(fabs(Htarget), acpb);
-            double Herr = Htarget - Hnow;
-            double HConvErr = fabs((Herr)/denom);
-            if (printLvl > 0) {
-                plogf("   equilibrate_HP: It = %d, Tcurr  = %g Hcurr = %g, Htarget = %g\n",
-                      n, Tnow, Hnow, Htarget);
-                plogf("                   H rel error = %g, cp = %g, HConvErr = %g\n",
-                      Herr, cpb, HConvErr);
-            }
-
-            if (HConvErr < err) { // || dTa < 1.0e-4) {
-                if (printLvl > 0) {
-                    plogf("   equilibrate_HP: CONVERGENCE: Hfinal  = %g Tfinal = %g, Its = %d \n",
-                          Hnow, Tnow, n);
-                    plogf("                   H rel error = %g, cp = %g, HConvErr = %g\n",
-                          Herr, cpb, HConvErr);
-                }
-                return iSuccess;
-            }
-            double Tnew = Tnow + dT;
-            if (Tnew < 0.0) {
-                Tnew = 0.5*Tnow;
-            }
-            m_mix->setTemperature(Tnew);
-        } catch (const CanteraError&) {
-            if (!estimateEquil) {
-                strt = -1;
-            } else {
-                double Tnew = 0.5*(Tnow + Thigh);
-                if (fabs(Tnew - Tnow) < 1.0) {
-                    Tnew = Tnow + 1.0;
-                }
-                m_mix->setTemperature(Tnew);
-            }
-        }
-    }
-    throw CanteraError("vcs_MultiPhaseEquil::equilibrate_HP",
-                       "No convergence for T");
+    return searchTemperature(XY, Htarget, Tlow, Thigh, estimateEquil, printLvl, err,
+                             maxsteps, loglevel);
 }
 
 int vcs_MultiPhaseEquil::equilibrate_SP(double Starget, double Tlow, double Thigh,
     int estimateEquil, int printLvl, double err, int maxsteps, int loglevel)
 {
-    int maxiter = 100;
-    int strt = estimateEquil;
+    return searchTemperature(SP, Starget, Tlow, Thigh, estimateEquil, printLvl, err,
+                             maxsteps, loglevel);
+}
 
-    // Lower bound on T. This will change as we progress in the calculation
+int vcs_MultiPhaseEquil::searchTemperature(int XY, double target, double Tlow,
+    double Thigh, int estimateEquil, int printLvl, double err, int maxsteps,
+    int loglevel)
+{
+    int strt = estimateEquil;
+    int printLvlSub = std::max(printLvl - 1, 0);
+
     if (Tlow <= 0.0) {
         Tlow = 0.5 * m_mix->minTemp();
     }
-    // Upper bound on T. This will change as we progress in the calculation
     if (Thigh <= 0.0 || Thigh > 1.0E6) {
         Thigh = 2.0 * m_mix->maxTemp();
     }
+    TemperatureSearch search(*m_mix, XY, target, err);
+    search.setBounds(Tlow, Thigh);
+    int maxiter = search.maxIterations(100);
 
-    double cpb = 1.0, dT;
-    double Slow = Undef;
-    double Shigh = Undef;
-    double Tnow = m_mix->temperature();
-    Tlow = std::min(Tnow, Tlow);
-    Thigh = std::max(Tnow, Thigh);
-    int printLvlSub = std::max(printLvl - 1, 0);
-
-    for (int n = 0; n < maxiter; n++) {
-        // start with a loose error tolerance, but tighten it as we get
-        // close to the final temperature
+    bool failed = false;
+    for (int n = 0; n < maxiter && !search.finished(); n++) {
+        // Changing the temperature can also fail, if a phase does not have a solution
+        // for its equation of state
         try {
-            Tnow = m_mix->temperature();
-            int iSuccess = equilibrate_TP(strt, printLvlSub, err, maxsteps, loglevel);
-            strt = 0;
-            double Snow = m_mix->entropy();
-            double pmoles[10];
-            pmoles[0] = m_mix->phaseMoles(0);
-            double Tmoles = pmoles[0];
-            double SperMole = Snow/Tmoles;
-            if (printLvl > 0) {
-                plogf("T = %g, Snow = %g ,Tmoles = %g,  SperMole = %g\n",
-                      Tnow, Snow, Tmoles, SperMole);
-            }
-
-            // the equilibrium entropy monotonically increases with T;
-            // if the current value is below the target, then we know the
-            // current temperature is too low. Set the lower bounds to the
-            // current condition.
-            if (Snow < Starget) {
-                if (Tnow > Tlow) {
-                    Tlow = Tnow;
-                    Slow = Snow;
-                } else {
-                    if (Slow > Starget && Snow < Slow) {
-                        Thigh = Tlow;
-                        Shigh = Slow;
-                        Tlow = Tnow;
-                        Slow = Snow;
-                    }
-                }
-            } else {
-                // the current enthalpy is greater than the target; therefore
-                // the current temperature is too high. Set the high bounds.
-                if (Tnow < Thigh) {
-                    Thigh = Tnow;
-                    Shigh = Snow;
-                }
-            }
-            if (Slow != Undef && Shigh != Undef) {
-                cpb = (Shigh - Slow)/(Thigh - Tlow);
-                dT = (Starget - Snow)/cpb;
-                double Tnew = Tnow + dT;
-                double dTa = fabs(dT);
-                double dTmax = 0.5*fabs(Thigh - Tlow);
-                if (Tnew > Thigh || Tnew < Tlow) {
-                    dTmax = 1.5*fabs(Thigh - Tlow);
-                }
-                dTmax = std::min(dTmax, 300.);
-                if (dTa > dTmax) {
-                    dT *= dTmax/dTa;
-                }
-            } else {
-                double Tnew = sqrt(Tlow*Thigh);
-                dT = Tnew - Tnow;
-            }
-
-            double acpb = std::max(fabs(cpb), 1.0E-6);
-            double denom = std::max(fabs(Starget), acpb);
-            double Serr = Starget - Snow;
-            double SConvErr = fabs((Serr)/denom);
-            if (printLvl > 0) {
-                plogf("   equilibrate_SP: It = %d, Tcurr  = %g Scurr = %g, Starget = %g\n",
-                      n, Tnow, Snow, Starget);
-                plogf("                   S rel error = %g, cp = %g, SConvErr = %g\n",
-                      Serr, cpb, SConvErr);
-            }
-
-            if (SConvErr < err) { // || dTa < 1.0e-4) {
-                if (printLvl > 0) {
-                    plogf("   equilibrate_SP: CONVERGENCE: Sfinal  = %g Tfinal = %g, Its = %d \n",
-                          Snow, Tnow, n);
-                    plogf("                   S rel error = %g, cp = %g, HConvErr = %g\n",
-                          Serr, cpb, SConvErr);
-                }
-                return iSuccess;
-            }
-            double Tnew = Tnow + dT;
-            if (Tnew < 0.0) {
-                Tnew = 0.5*Tnow;
-            }
-            m_mix->setTemperature(Tnew);
-        } catch (const CanteraError&) {
-            if (!estimateEquil) {
+            if (failed && strt != -1) {
                 strt = -1;
-            } else {
-                double Tnew = 0.5*(Tnow + Thigh);
-                if (fabs(Tnew - Tnow) < 1.0) {
-                    Tnew = Tnow + 1.0;
+            } else if (failed) {
+                search.skip();
+                if (search.finished() || search.stalled()) {
+                    break;
                 }
-                m_mix->setTemperature(Tnew);
             }
+            failed = true;
+            // Use a new solver for each step, since the estimates for phases that are
+            // not present can be unsuitable at the next temperature.
+            int steps = search.solverSteps(maxsteps);
+            vcs_MultiPhaseEquil solver(m_mix, printLvlSub);
+            if (solver.equilibrate_TP(strt, printLvlSub, err, steps, loglevel) != 0) {
+                continue;
+            }
+            strt = 0;
+            if (printLvl > 0) {
+                plogf("   searchTemperature: It = %d, T = %g, relative error = %g\n",
+                      n, m_mix->temperature(), search.error());
+            }
+            search.update();
+            failed = false;
+        } catch (const CanteraError&) {
+            // Continue with a different temperature
         }
     }
-    throw CanteraError("vcs_MultiPhaseEquil::equilibrate_SP",
-                       "No convergence for T");
+    if (!search.finished()) {
+        throw CanteraError("vcs_MultiPhaseEquil::searchTemperature",
+                           "No convergence for T");
+    }
+    if (search.atTransition()) {
+        search.setTransitionState();
+    }
+    if (printLvl > 0) {
+        plogf("   searchTemperature: CONVERGENCE: T = %g, relative error = %g\n",
+              m_mix->temperature(), search.error());
+    }
+    return 0;
 }
 
 int vcs_MultiPhaseEquil::equilibrate(int XY, int estimateEquil, int printLvl,

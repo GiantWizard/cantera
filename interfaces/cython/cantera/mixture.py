@@ -339,7 +339,9 @@ class Mixture:
         :param XY:
             A two-letter string, which must be one of the set::
 
-                ['TP', 'HP', 'SP']
+                ['TP', 'HP', 'SP', 'UP', 'TV', 'UV', 'SV']
+
+            'UP', 'UV' and 'SV' are only supported by the 'vcs' solver.
         :param solver: Set to either 'auto', 'vcs', or 'gibbs' to choose
             implementation of the solver to use. 'vcs' uses the solver
             implemented in the C++ class 'VCSnonideal', 'gibbs' uses the one
@@ -368,6 +370,13 @@ class Mixture:
             Determines the amount of output displayed during the solution
             process. 0 indicates no output, while larger numbers produce
             successively more verbose information.
+
+        If the specified enthalpy or entropy is between the values on either side of a
+        phase transition, the result is a mixture of both phases at the temperature of
+        the transition.
+
+        If no solution is found, a `CanteraError` is raised and the initial temperature,
+        pressure, and composition are restored.
         """
         self.mix.equilibrate(stringify(XY.upper()), stringify(solver), rtol,
                              max_steps, max_iter, estimate_equil, log_level)

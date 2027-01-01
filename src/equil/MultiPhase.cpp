@@ -10,6 +10,7 @@
 #include "cantera/equil/ChemEquil.h"
 #include "cantera/equil/MultiPhase.h"
 #include "cantera/equil/MultiPhaseEquil.h"
+#include "cantera/equil/TemperatureSearch.h"
 #include "cantera/equil/vcs_MultiPhaseEquil.h"
 #include "cantera/thermo/ThermoPhase.h"
 #include "cantera/base/stringUtils.h"
@@ -443,7 +444,6 @@ double MultiPhase::equilibrate_MultiPhaseEquil(int XY, double err, int maxsteps,
                                                int maxiter, int loglevel)
 {
     bool strt = false;
-    double dta = 0.0;
     if (!m_init) {
         init();
     }
@@ -452,132 +452,58 @@ double MultiPhase::equilibrate_MultiPhaseEquil(int XY, double err, int maxsteps,
         // create an equilibrium manager
         MultiPhaseEquil e(this);
         return e.equilibrate(XY, err, maxsteps, loglevel);
-    } else if (XY == HP) {
-        double h0 = enthalpy();
-        double Tlow = 0.5*m_Tmin; // lower bound on T
-        double Thigh = 2.0*m_Tmax; // upper bound on T
-        double Hlow = Undef, Hhigh = Undef;
-        for (int n = 0; n < maxiter; n++) {
+    } else if (XY == HP || XY == SP) {
+        TemperatureSearch search(*this, XY, (XY == HP) ? enthalpy() : entropy(), err);
+        if (XY == SP) {
+            // Isentropic processes can result in temperatures far beyond the limits of
+            // the thermo data
+            search.setBounds(1.0, 1e6);
+        }
+        bool failed = false;
+        maxiter = search.maxIterations(maxiter);
+        for (int n = 0; n < maxiter && !search.finished(); n++) {
+            // Changing the temperature can also fail, if a phase does not have a
+            // solution for its equation of state
             try {
+                if (failed) {
+                    if (!strt) {
+                        strt = true;
+                    } else {
+                        search.skip();
+                        if (search.finished() || search.stalled()) {
+                            break;
+                        }
+                    }
+                }
+                failed = true;
                 // if 'strt' is false, the current composition will be used as the
                 // starting estimate; otherwise it will be estimated. Construction can
                 // fail if the temperature guess puts a phase outside its valid
                 // temperature range while it still has moles in the current
-                // composition; the catch block below recovers by recomputing the
-                // initial composition (strt=true).
+                // composition; in this case, the initial composition is recomputed
+                // (strt=true).
                 MultiPhaseEquil e(this, strt);
-                // start with a loose error tolerance, but tighten it as we get close to
-                // the final temperature
-                e.equilibrate(TP, err, maxsteps, loglevel);
-                double hnow = enthalpy();
-                // the equilibrium enthalpy monotonically increases with T;
-                // if the current value is below the target, the we know the
-                // current temperature is too low. Set
-                if (hnow < h0) {
-                    if (m_temp > Tlow) {
-                        Tlow = m_temp;
-                        Hlow = hnow;
-                    }
-                } else {
-                    // the current enthalpy is greater than the target;
-                    // therefore the current temperature is too high.
-                    if (m_temp < Thigh) {
-                        Thigh = m_temp;
-                        Hhigh = hnow;
-                    }
-                }
-                double dt;
-                if (Hlow != Undef && Hhigh != Undef) {
-                    double cpb = (Hhigh - Hlow)/(Thigh - Tlow);
-                    dt = (h0 - hnow)/cpb;
-                    dta = fabs(dt);
-                    double dtmax = 0.5*fabs(Thigh - Tlow);
-                    if (dta > dtmax) {
-                        dt *= dtmax/dta;
-                    }
-                } else {
-                    double tnew = sqrt(Tlow*Thigh);
-                    dt = tnew - m_temp;
-                }
-
-                double herr = fabs((h0 - hnow)/h0);
-
-                if (herr < err) {
-                    return err;
-                }
-                double tnew = m_temp + dt;
-                if (tnew < 0.0) {
-                    tnew = 0.5*m_temp;
-                }
-                setTemperature(tnew);
+                e.equilibrate(TP, err, search.solverSteps(maxsteps), loglevel);
+                double dT = search.update();
+                failed = false;
 
                 // if the size of Delta T is not too large, use
                 // the current composition as the starting estimate
-                if (dta < 100.0) {
-                    strt = false;
-                }
-
-            } catch (CanteraError&) {
-                if (!strt) {
-                    strt = true;
-                } else {
-                    double tnew = 0.5*(m_temp + Thigh);
-                    if (fabs(tnew - m_temp) < 1.0) {
-                        tnew = m_temp + 1.0;
-                    }
-                    setTemperature(tnew);
-                }
-            }
-        }
-        throw CanteraError("MultiPhase::equilibrate_MultiPhaseEquil",
-                           "No convergence for T");
-    } else if (XY == SP) {
-        double s0 = entropy();
-        double Tlow = 1.0; // lower bound on T
-        double Thigh = 1.0e6; // upper bound on T
-        for (int n = 0; n < maxiter; n++) {
-            try {
-                // Construction (inside the try so the catch below can recover) can fail
-                // if the temperature guess puts a condensed phase outside its valid
-                // range while it still has moles in the current composition; recovery
-                // recomputes the initial composition (strt=true).
-                MultiPhaseEquil e(this, strt);
-                e.equilibrate(TP, err, maxsteps, loglevel);
-                double snow = entropy();
-                if (snow < s0) {
-                    Tlow = std::max(Tlow, m_temp);
-                } else {
-                    Thigh = std::min(Thigh, m_temp);
-                }
-                double dt = (s0 - snow)*m_temp/cp();
-                double dtmax = 0.5*fabs(Thigh - Tlow);
-                dtmax = (dtmax > 500.0 ? 500.0 : dtmax);
-                dta = fabs(dt);
-                if (dta > dtmax) {
-                    dt *= dtmax/dta;
-                }
-                if (dta < 1.0e-4) {
-                    return err;
-                }
-                double tnew = m_temp + dt;
-                setTemperature(tnew);
-
-                // if the size of Delta T is not too large, use
-                // the current composition as the starting estimate
-                if (dta < 100.0) {
+                if (fabs(dT) < 100.0) {
                     strt = false;
                 }
             } catch (CanteraError&) {
-                if (!strt) {
-                    strt = true;
-                } else {
-                    double tnew = 0.5*(m_temp + Thigh);
-                    setTemperature(tnew);
-                }
+                // Handled in the next iteration
             }
         }
-        throw CanteraError("MultiPhase::equilibrate_MultiPhaseEquil",
-                           "No convergence for T");
+        if (!search.finished()) {
+            throw CanteraError("MultiPhase::equilibrate_MultiPhaseEquil",
+                               "No convergence for T");
+        }
+        if (search.atTransition()) {
+            search.setTransitionState();
+        }
+        return err;
     } else if (XY == TV) {
         double v0 = volume();
         bool start = true;
@@ -598,11 +524,12 @@ double MultiPhase::equilibrate_MultiPhaseEquil(int XY, double err, int maxsteps,
             double dVdP = (volume() - vnow)/(0.01*pnow);
             setPressure(pnow + 0.5*(v0 - vnow)/dVdP);
         }
+        throw CanteraError("MultiPhase::equilibrate_MultiPhaseEquil",
+                           "No convergence for V");
     } else {
         throw CanteraError("MultiPhase::equilibrate_MultiPhaseEquil",
                            "unknown option");
     }
-    return -1.0;
 }
 
 void MultiPhase::equilibrate(const string& XY, const string& solver,

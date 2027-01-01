@@ -336,6 +336,13 @@ public:
      *      log_level=0 suppresses diagnostics, and increasingly-verbose
      *      messages are written as loglevel increases.
      *
+     * If the specified enthalpy or entropy is between the values on either side of a
+     * phase transition, the result is a mixture of both phases at the temperature of
+     * the transition.
+     *
+     * If no solution is found, a CanteraError is thrown and the initial temperature,
+     * pressure, and composition are restored.
+     *
      * @ingroup equilGroup
      */
     void equilibrate(const string& XY, const string& solver="auto",

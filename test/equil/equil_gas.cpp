@@ -335,7 +335,7 @@ public:
         double u0 = gas.intEnergy_mass();
         double rho0 = gas.density();
         save_elemental_mole_fractions();
-        gas.equilibrate("UV", solver);
+        gas.equilibrate("UV", solver, 1e-10);
         EXPECT_NEAR(u0, gas.intEnergy_mass(), 1e-4);
         EXPECT_NEAR(rho0, gas.density(), 1e-5);
         check();
