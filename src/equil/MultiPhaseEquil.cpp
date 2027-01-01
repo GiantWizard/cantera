@@ -61,15 +61,14 @@ MultiPhaseEquil::MultiPhaseEquil(MultiPhase* mix, bool start, int loglevel) : m_
         }
     }
 
-    // include pure single-constituent phases only if their thermo data are
-    // valid for this temperature. This is necessary, since some thermo
-    // polynomial fits are done only for a limited temperature range. For
-    // example, using the NASA polynomial fits for solid ice and liquid water,
-    // if this were not done the calculation would predict solid ice to be
-    // present far above its melting point, since the thermo polynomial fits
-    // only extend to 273.15 K, and give unphysical results above this
-    // temperature, leading (incorrectly) to Gibbs free energies at high
-    // temperature lower than for liquid water.
+    // include pure single-constituent phases only if they are not excluded at this
+    // temperature, see MultiPhase::excludedByTemperature(). This is necessary, since
+    // some thermo polynomial fits are done only for a limited temperature range. For
+    // example, using the NASA polynomial fits for solid ice and liquid water, if this
+    // were not done the calculation would predict solid ice to be present far above its
+    // melting point, since the thermo polynomial fits only extend to 273.15 K, and give
+    // unphysical results above this temperature, leading (incorrectly) to Gibbs free
+    // energies at high temperature lower than for liquid water.
     //
     // When start=true (the default for TP equilibration), the solver computes
     // its own initial composition from elemental totals. In that case, if an
@@ -79,8 +78,7 @@ MultiPhaseEquil::MultiPhaseEquil(MultiPhase* mix, bool start, int loglevel) : m_
     vector<size_t> excluded_with_nonzero_moles;
     for (size_t k = 0; k < m_nsp_mix; k++) {
         size_t ip = m_mix->speciesPhaseIndex(k);
-        if (!m_mix->solutionSpecies(k) &&
-                !m_mix->tempOK(ip)) {
+        if (m_mix->excludedByTemperature(ip)) {
             m_incl_species[k] = 0;
             if (m_mix->speciesMoles(k) > 0.0) {
                 if (!start) {

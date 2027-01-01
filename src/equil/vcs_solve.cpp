@@ -11,6 +11,7 @@
 #include "cantera/base/stringUtils.h"
 #include "cantera/equil/vcs_VolPhase.h"
 #include "cantera/equil/MultiPhase.h"
+#include "cantera/thermo/Species.h"
 #include "cantera/thermo/speciesThermoTypes.h"
 #include "cantera/thermo/ThermoPhase.h"
 
@@ -20,6 +21,11 @@ namespace Cantera
 {
 
 namespace {
+
+//! Nondimensional Gibbs free energy added to species in phases that are excluded based
+//! on the temperature range of their thermo data. Needs to be larger than the magnitude
+//! of G/RT for all other species.
+const double InvalidTempPenalty = 1e6;
 
 void printProgress(const vector<string>& spName, const vector<double>& soln,
                    const vector<double>& ff)
@@ -1126,6 +1132,12 @@ double VCS_SOLVE::vcs_phaseStabilityTest(const size_t iph)
     return funcPhaseStability;
 }
 
+bool VCS_SOLVE::excludedByTemperature(size_t iph) const
+{
+    return m_VolPhaseList[iph]->phiVarIndex() == npos
+           && m_mix->excludedByTemperature(iph);
+}
+
 int VCS_SOLVE::vcs_evalSS_TP(int ipr, int ip1, double Temp, double pres)
 {
     for (size_t iph = 0; iph < m_numPhases; iph++) {
@@ -1135,6 +1147,11 @@ int VCS_SOLVE::vcs_evalSS_TP(int ipr, int ip1, double Temp, double pres)
     }
     for (size_t k = 0; k < m_nsp; k++) {
         m_SSfeSpecies[k] /= GasConstant * m_temperature;
+        if (excludedByTemperature(m_phaseID[k])) {
+            // Extrapolation can also give large negative values that offset the penalty
+            m_SSfeSpecies[k] = std::max(m_SSfeSpecies[k], -0.5 * InvalidTempPenalty);
+            m_SSfeSpecies[k] += InvalidTempPenalty;
+        }
     }
 
     return VCS_SUCCESS;

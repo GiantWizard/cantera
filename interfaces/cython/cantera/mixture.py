@@ -371,12 +371,21 @@ class Mixture:
             process. 0 indicates no output, while larger numbers produce
             successively more verbose information.
 
+        Phases containing a single species are excluded above the maximum temperature of
+        their thermo data. Below the minimum temperature, they are excluded if another
+        phase with the same composition replaces them. The 'vcs' solver still includes
+        these phases if they are needed to satisfy the element abundances.
+
         If the specified enthalpy or entropy is between the values on either side of a
         phase transition, the result is a mixture of both phases at the temperature of
         the transition.
 
         If no solution is found, a `CanteraError` is raised and the initial temperature,
         pressure, and composition are restored.
+
+        .. versionchanged:: 4.0
+            Added support for states within a phase transition. The 'vcs' solver takes
+            the temperature limits of phases containing a single species into account.
         """
         self.mix.equilibrate(stringify(XY.upper()), stringify(solver), rtol,
                              max_steps, max_iter, estimate_equil, log_level)

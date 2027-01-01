@@ -540,10 +540,6 @@ class TestKOH_Equil:
 
             data[i,1:] = self.mix.species_moles
 
-        # The reference values for this test are all completely non-physical, due to the
-        # VCS solver extrapolating thermo polynomials outside of their valid range. See
-        # https://github.com/Cantera/cantera/issues/270. The results show ice at
-        # temperatures of over 1000 K, and liquid water for temperatures of 2000-5000 K.
         compare(data, test_data_path / "koh-equil-TP.csv")
 
     @pytest.mark.slow_test
@@ -568,7 +564,7 @@ class TestKOH_Equil:
             data[i,1] = self.mix.T # equilibrated temperature
             data[i,2:] = self.mix.species_moles
 
-        compare(data, test_data_path / "koh-equil-HP.csv", rtol=2e-8)
+        compare(data, test_data_path / "koh-equil-HP.csv")
 
 
 @pytest.fixture(scope='function')
@@ -777,6 +773,151 @@ def test_excluded_species_extra_element(solver, include_h2o):
     assert mix.phase_moles("PbO_yw") == approx(0.0)
     assert mix.phase_moles("PbO2_s") == approx(1.0, rel=1e-6)
     assert mix.phase_moles() == approx(phase_moles_ref, rel=1e-6)
+
+
+class TestTemperatureLimits:
+    """
+    Equilibrium of mixtures at temperatures where the thermo data for some condensed
+    phases are not valid. See https://github.com/Cantera/cantera/issues/270.
+    """
+    @pytest.fixture(autouse=True)
+    def create_phases(self):
+        self.gas = ct.Solution("h2o2.yaml", transport_model=None)
+        self.ice = ct.Solution("water.yaml", "ice")
+        self.liquid = ct.Solution("water.yaml", "liquid_water")
+
+    @pytest.mark.parametrize("estimate_equil", [0, 1, -1])
+    @pytest.mark.parametrize("moles", [
+        (1.0, 0.0, 0.0), (1.0, 0.0, 2.0), (1.0, 2.0, 0.0), (0.0, 1.0, 1.0)])
+    def test_no_condensed_water(self, moles, estimate_equil):
+        # Initial states include phases that do not have valid data at this temperature
+        self.gas.TPX = 1000, ct.one_atm, "H2O:1.0"
+        mix = ct.Mixture(list(zip([self.gas, self.liquid, self.ice], moles)))
+        mix.T = 1000
+        mix.P = ct.one_atm
+        mix.equilibrate("TP", solver="vcs", estimate_equil=estimate_equil)
+        assert mix.phase_moles() == approx([sum(moles), 0.0, 0.0], rel=1e-5)
+
+    @pytest.mark.parametrize("T, psat", [(280, 991.8), (320, 10546.0), (360, 62193.6)])
+    def test_saturation(self, T, psat):
+        # Comparison with saturation pressures from IAPWS-95
+        self.gas.TPX = T, ct.one_atm, "AR:1.0"
+        mix = ct.Mixture([(self.gas, 1.0), (self.liquid, 0.0), (self.ice, 5.0)])
+        mix.T = T
+        mix.P = ct.one_atm
+        mix.equilibrate("TP", solver="vcs")
+        X_H2O = mix.species_moles[mix.species_index(0, "H2O")] / mix.phase_moles(0)
+        assert X_H2O * mix.P == approx(psat, rel=0.02)
+        assert mix.phase_moles(1) > 1.0
+        assert mix.phase_moles(2) == 0.0
+
+    def test_required_by_elements(self):
+        # Ice is retained if there is no other way to satisfy the element balances
+        self.gas.TPX = 1000, ct.one_atm, "AR:1.0"
+        inert = ct.Solution(thermo="ideal-gas", species=[self.gas.species("AR")])
+        mix = ct.Mixture([(inert, 1.0), (self.ice, 2.0)])
+        mix.T = 1000
+        mix.P = ct.one_atm
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.phase_moles() == approx([1.0, 2.0])
+
+    def test_initial_estimate(self):
+        # The solver does not find the solution when starting from this composition
+        self.gas.TPX = 1052.8, 1810, "H2O:1.0"
+        mix = ct.Mixture([(self.gas, 1.0), (self.liquid, 0.14), (self.ice, 0.85)])
+        mix.T = 1052.8
+        mix.P = 1810
+        mix.equilibrate("TP", solver="vcs", estimate_equil=0)
+        assert mix.phase_moles(1) == 0.0
+        assert mix.phase_moles(2) == 0.0
+
+    @pytest.mark.parametrize("T0", [265, 272, 274])
+    def test_supercooled_liquid(self, T0):
+        # Liquid water can exist below its temperature range if ice is not included
+        self.gas.TPX = T0, ct.one_atm, "H2:0.04, O2:0.02, AR:0.94"
+        mix = ct.Mixture([(self.gas, 1.0), (self.liquid, 1.0)])
+        mix.T = T0
+        mix.P = ct.one_atm
+        H0 = self.gas.enthalpy_mole + self.liquid.enthalpy_mole
+        mix.equilibrate("HP", solver="vcs")
+        H = (mix.phase_moles(0) * self.gas.enthalpy_mole
+             + mix.phase_moles(1) * self.liquid.enthalpy_mole)
+        assert H == approx(H0, rel=1e-8)
+        assert 320 < mix.T < 330
+        assert_at_equilibrium(mix)
+
+    @pytest.mark.parametrize("T0", [298.15, 300])
+    def test_room_temperature(self, T0):
+        # The data for MgO start at 300 K
+        gas_species = {S.name: S for S in ct.Species.list_from_file("nasa_gas.yaml")}
+        gas = ct.Solution(thermo="ideal-gas", species=[
+            gas_species[name] for name in ("O2", "N2", "O", "N", "NO", "Mg", "MgO")])
+        condensed = {
+            S.name: S for S in ct.Species.list_from_file("nasa_condensed.yaml")}
+        solids = [ct.Solution(thermo="fixed-stoichiometry", species=[condensed[name]])
+                  for name in ("Mg(cr)", "Mg(L)", "MgO(s)", "MgO(L)")]
+        gas.TPX = T0, 1e5, "O2:0.21, N2:0.79"
+        mix = ct.Mixture([(gas, 1.0)] + list(zip(solids, [0.1, 0.0, 0.0, 0.0])))
+        mix.T = T0
+        mix.P = 1e5
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.phase_moles()[1:] == approx([0.0, 0.0, 0.1, 0.0])
+
+        mix.species_moles = "O2:0.21, N2:0.79, Mg(cr):0.1"
+        mix.T = T0
+        mix.equilibrate("HP")
+        assert 1900 < mix.T < 2100
+        assert mix.phase_moles(3) == approx(0.1, rel=1e-2)
+
+    def test_electrode(self):
+        # The electric potential of this phase is unknown, so it is not excluded
+        plasma = ct.Solution("KOH.yaml", "KOH_plasma")
+        metal = ct.Solution("sofc.yaml", "metal")
+        data = metal.species(0).input_data
+        data["thermo"]["T-max"] = 1000.0
+        metal_limited = ct.Solution(thermo="electron-cloud", elements=["E"],
+                                    species=[ct.Species.from_dict(data)])
+        assert metal_limited.max_temp == 1000
+        moles = []
+        voltage = []
+        for electrode in (metal, metal_limited):
+            plasma.TPX = 3000, ct.one_atm, "K:1.0, O2:1.0"
+            mix = ct.Mixture([(plasma, 1.0), (electrode, 1.0)])
+            mix.T = 3000
+            mix.P = ct.one_atm
+            mix.equilibrate("TP", solver="vcs")
+            moles.append(mix.species_moles)
+            voltage.append(electrode.electric_potential)
+        assert moles[1] == approx(moles[0], rel=1e-8)
+        assert voltage[1] == approx(voltage[0], rel=1e-8)
+
+    def test_extrapolation(self):
+        # Extrapolating the polynomial for ice results in a large negative Gibbs energy
+        mix = ct.Mixture([(self.gas, 1.0), (self.ice, 0.0)])
+        mix.T = 15000
+        mix.P = ct.one_atm
+        mix.species_moles = "H2O:1.0"
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.phase_moles(1) == 0.0
+
+    def test_gibbs_comparison(self):
+        # The same condensed phases and composition should be found by both solvers
+        names = ["K_solid", "K_liquid", "KOH_a", "KOH_b", "KOH_liquid", "K2O2_solid",
+                 "K2O_solid", "KO2_solid", "ice", "liquid_water", "KOH_plasma"]
+        phases = [ct.Solution("KOH.yaml", name) for name in names]
+        for T in np.linspace(310, 4900, 52):
+            moles = []
+            for solver in ("vcs", "gibbs"):
+                mix = ct.Mixture([(phase, 1.0) for phase in phases])
+                mix.T = T
+                mix.P = ct.one_atm
+                mix.species_moles = "K:1.03, H2:2.12, O2:0.9"
+                mix.equilibrate("TP", solver=solver)
+                moles.append(mix.species_moles)
+                for n, phase in zip(mix.phase_moles(), phases):
+                    if phase.n_species == 1 and n > 0:
+                        assert phase.min_temp <= T <= phase.max_temp
+            assert moles[0] == approx(moles[1], abs=1e-7), f"T = {T}"
 
 
 class TestPhaseTransition:

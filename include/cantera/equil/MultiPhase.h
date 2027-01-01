@@ -277,15 +277,14 @@ public:
      * Gibbs minimization. For solution phases (more than one species), this
      * does the same thing as getChemPotentials. But for stoichiometric
      * phases, this writes into array @e mu the user-specified value @e not_mu
-     * instead of the chemical potential if the temperature is outside the
-     * range for which the thermo data for the one species in the phase are
-     * valid. The need for this arises since many condensed phases have thermo
-     * data fit only for the temperature range for which they are stable. For
-     * example, in the NASA database, the fits for H2O(s) are only done up to
-     * 0 C, the fits for H2O(L) are only done from 0 C to 100 C, etc. Using
-     * the polynomial fits outside the range for which the fits were done can
-     * result in spurious chemical potentials, and can lead to condensed
-     * phases appearing when in fact they should be absent.
+     * instead of the chemical potential if the phase is excluded at the current
+     * temperature, see excludedByTemperature(). The need for this arises since many
+     * condensed phases have thermo data fit only for the temperature range for which
+     * they are stable. For example, in the NASA database, the fits for H2O(s) are only
+     * done up to 0 C, the fits for H2O(L) are only done from 0 C to 100 C, etc. Using
+     * the polynomial fits outside the range for which the fits were done can result in
+     * spurious chemical potentials, and can lead to condensed phases appearing when in
+     * fact they should be absent.
      *
      * By setting @e not_mu to a large positive value, it is possible to force
      * routines which seek to minimize the Gibbs free energy of the mixture to
@@ -335,6 +334,11 @@ public:
      *  @param log_level  loglevel Controls amount of diagnostic output.
      *      log_level=0 suppresses diagnostics, and increasingly-verbose
      *      messages are written as loglevel increases.
+     *
+     * Phases containing a single species are excluded above the maximum temperature of
+     * their thermo data. Below the minimum temperature, they are excluded if another
+     * phase with the same composition replaces them. The 'vcs' solver still includes
+     * these phases if they are needed to satisfy the element abundances.
      *
      * If the specified enthalpy or entropy is between the values on either side of a
      * phase transition, the result is a mixture of both phases at the temperature of
@@ -476,6 +480,21 @@ public:
      * @param p  Index of the phase.
      */
     bool tempOK(size_t p) const;
+
+    //! Check whether a single-species phase should be excluded from equilibrium
+    //! calculations at the current temperature, because extrapolating its thermo data
+    //! could give unphysical results.
+    /**
+     * A phase is excluded above the temperature range of its thermo data. For example,
+     * extrapolating the data for ice predicts that it is stable at 1000 K. Below this
+     * range, it is only excluded if the mixture contains a phase with the same
+     * composition that replaces it, such as ice for liquid water. Otherwise, products
+     * with data starting at 300 K could not form at room temperature.
+     *
+     * @param p  Index of the phase
+     * @since New in %Cantera 4.0
+     */
+    bool excludedByTemperature(size_t p) const;
 
     // These methods are meant for internal use.
 

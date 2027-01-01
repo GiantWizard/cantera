@@ -13,6 +13,7 @@
 #include "cantera/equil/TemperatureSearch.h"
 #include "cantera/equil/vcs_MultiPhaseEquil.h"
 #include "cantera/thermo/ThermoPhase.h"
+#include "cantera/thermo/Species.h"
 #include "cantera/base/stringUtils.h"
 #include "cantera/base/utilities.h"
 
@@ -219,7 +220,7 @@ void MultiPhase::getValidChemPotentials(double not_mu, span<double> mu,
     // iterate over the phases
     size_t loc = 0;
     for (size_t i = 0; i < nPhases(); i++) {
-        if (tempOK(i) || m_phase[i]->nSpecies() > 1) {
+        if (!excludedByTemperature(i)) {
             if (!standard) {
                 m_phase[i]->getChemPotentials(mu.subspan(loc, m_phase[i]->nSpecies()));
             } else {
@@ -698,6 +699,25 @@ double MultiPhase::moleFraction(const size_t kGlob) const
 bool MultiPhase::tempOK(const size_t p) const
 {
     return m_temp_OK[p];
+}
+
+bool MultiPhase::excludedByTemperature(size_t p) const
+{
+    const ThermoPhase& phase = *m_phase[p];
+    if (phase.nSpecies() > 1 || tempOK(p)) {
+        return false;
+    }
+    if (m_temp > phase.maxTemp()) {
+        return true;
+    }
+    for (const auto& other : m_phase) {
+        if (other->nSpecies() == 1 && other->minTemp() < phase.minTemp()
+            && m_temp <= other->maxTemp()
+            && other->species(0)->composition == phase.species(0)->composition) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void MultiPhase::uploadMoleFractionsFromPhases()

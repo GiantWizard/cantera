@@ -386,9 +386,18 @@ public:
      */
     double vcs_phaseStabilityTest(const size_t iph);
 
+    //! Check whether a phase should be excluded at the current temperature, see
+    //! MultiPhase::excludedByTemperature(). Does not apply to phases where the unknown
+    //! is the electric potential.
+    bool excludedByTemperature(size_t iph) const;
+
     /**
      * Evaluate the standard state free energies at the current temperature
      * and pressure. Ideal gas pressure contribution is added in here.
+     *
+     * Phases where excludedByTemperature() is `true` are assigned a large free energy,
+     * so they are only present at equilibrium if there is no other way to satisfy the
+     * element abundances.
      *
      * @param  ipr   1 -> Print results to standard output;  0 -> don't report
      *     on anything
