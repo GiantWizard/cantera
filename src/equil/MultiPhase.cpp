@@ -463,6 +463,7 @@ double MultiPhase::equilibrate_MultiPhaseEquil(int XY, double err, int maxsteps,
             // the thermo data
             search.setBounds(1.0, 1e6);
         }
+        vector<double> initialMoleFractions, initialMoles;
         bool failed = false;
         maxiter = search.maxIterations(maxiter);
         for (int n = 0; n < maxiter && !search.finished(); n++) {
@@ -470,8 +471,12 @@ double MultiPhase::equilibrate_MultiPhaseEquil(int XY, double err, int maxsteps,
             // solution for its equation of state
             try {
                 if (failed) {
+                    // The solver does not necessarily conserve elements when it fails
+                    m_moleFractions = initialMoleFractions;
+                    m_moles = initialMoles;
                     if (!strt) {
                         strt = true;
+                        updatePhases();
                     } else {
                         search.skip();
                         if (search.finished() || search.stalled()) {
@@ -480,6 +485,8 @@ double MultiPhase::equilibrate_MultiPhaseEquil(int XY, double err, int maxsteps,
                     }
                 }
                 failed = true;
+                initialMoleFractions = m_moleFractions;
+                initialMoles = m_moles;
                 // if 'strt' is false, the current composition will be used as the
                 // starting estimate; otherwise it will be estimated. Construction can
                 // fail if the temperature guess puts a phase outside its valid
@@ -488,6 +495,9 @@ double MultiPhase::equilibrate_MultiPhaseEquil(int XY, double err, int maxsteps,
                 // (strt=true).
                 MultiPhaseEquil e(this, strt);
                 e.equilibrate(TP, err, search.solverSteps(maxsteps), loglevel);
+                // Use this solution if changing the temperature fails
+                initialMoleFractions = m_moleFractions;
+                initialMoles = m_moles;
                 double dT = search.update();
                 failed = false;
 

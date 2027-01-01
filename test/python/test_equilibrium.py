@@ -1254,6 +1254,84 @@ class TestTemperatureLimits:
         mix.equilibrate("TP", solver="vcs", estimate_equil=-1)
         assert mix.phase_moles() == approx([0.003674, 4.01539, 0, 0], rel=1e-6)
 
+    @pytest.mark.parametrize("T", [800, 2000, 3152.33, 4000])
+    def test_condensed_reactants(self, T):
+        # Evaporation of liquids in the absence of any gas, where most of the gas phase
+        # species can not be formed initially
+        phases = create_nasa_phases(*find_nasa_species(["Na", "C", "O", "H"]))
+        moles = []
+        for solver in ("vcs", "gibbs"):
+            mix = ct.Mixture(phases)
+            mix.T = T
+            mix.P = ct.one_atm
+            mix.species_moles = "Na2CO3(I):3.159, H2O(L):3.0"
+            mix.equilibrate("TP", solver=solver)
+            moles.append(mix.species_moles)
+        assert moles[0] == approx(moles[1], abs=1e-6)
+        for n, phase in zip(mix.phase_moles()[1:], phases[1:]):
+            assert n == 0.0 or phase.min_temp <= T <= phase.max_temp
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("metal, oxides, T", [
+        ("Ca", ["CaO(s)", "CaO(L)"], 1998.0),
+        ("Fe", ["FeO(s)", "Fe2O3(s)", "Fe3O4(s)"], 1418.7)])
+    def test_combustion_from_room_temperature(self, metal, oxides, T, solver):
+        # The data for the oxides start at 300 K
+        mix = ct.Mixture(create_nasa_phases(
+            [metal, f"{metal}O", "O", "O2", "N", "N2", "NO"], [f"{metal}(a)"] + oxides))
+        mix.T = 298.15
+        mix.P = ct.one_atm
+        mix.species_moles = f"{metal}(a):0.1, O2:0.21, N2:0.79"
+        mix.equilibrate("HP", solver=solver)
+        assert mix.T == approx(T, abs=0.1)
+
+    def test_negative_heat_capacity(self):
+        # Extrapolating the data for liquid sulfur below its melting point gives
+        # negative heat capacities
+        gas, liquid = create_nasa_phases(["S2", "S8", "O2", "SO2", "S2O"], ["S(L)"])
+        gas.TPX = 280, ct.one_atm, "S2O:1.0"
+        mix = ct.Mixture([(gas, 1.0), (liquid, 0.0)])
+        mix.T = 280
+        mix.P = ct.one_atm
+        mix.equilibrate("HP", solver="vcs")
+        reference = ct.Solution(thermo="ideal-gas", species=gas.species())
+        reference.TPX = 280, ct.one_atm, "S2O:1.0"
+        reference.equilibrate("HP", rtol=1e-10)
+        assert mix.T == approx(reference.T, rel=1e-6)
+        assert mix.phase_moles(1) == 0.0
+
+    def test_gibbs_element_conservation(self):
+        # There is no phase that can contain oxygen at this temperature
+        mix = ct.Mixture(create_nasa_phases([], ["H2O(s)", "Jet-A(L)"]))
+        mix.T = 500
+        mix.P = ct.one_atm
+        mix.species_moles = "H2O(s):1.0, Jet-A(L):1.0"
+        with pytest.raises(ct.CanteraError, match="does not conserve element"):
+            mix.equilibrate("TP", solver="gibbs")
+
+    def test_gibbs_recovery(self):
+        # The solver fails at some of the temperatures, where the composition after the
+        # last iteration does not conserve elements
+        mix = ct.Mixture(create_nasa_phases(
+            ["Ti", "C", "C2", "C3", "C4", "C5"],
+            ["C(gr)", "Ti(a)", "Ti(b)", "Ti(L)", "TiC(s)", "TiC(L)"]))
+        mix.T = 300
+        mix.P = 39400
+        mix.species_moles = "Ti(a):3.5, C(gr):0.25, C:0.4"
+        mix.equilibrate("HP", solver="gibbs")
+        assert mix.T == approx(2797.25, abs=0.1)
+        assert mix.element_moles("Ti") == approx(3.5)
+        assert mix.element_moles("C") == approx(0.65)
+
+    def test_gibbs_no_valid_species(self):
+        # No species with valid data at this temperature
+        mix = ct.Mixture([self.liquid, self.ice])
+        mix.T = 1000
+        mix.P = ct.one_atm
+        mix.species_moles = [1.0, 1.0]
+        with pytest.raises(ct.CanteraError, match="no species with valid thermo"):
+            mix.equilibrate("TP", solver="gibbs")
+
     def test_gibbs_comparison(self):
         # The same condensed phases and composition should be found by both solvers
         names = ["K_solid", "K_liquid", "KOH_a", "KOH_b", "KOH_liquid", "K2O2_solid",
@@ -1414,6 +1492,100 @@ class TestPhaseTransition:
         assert self.total(mix, name) == approx(target, rel=1e-8)
         assert 273.15 < mix.T < 320
         assert_at_equilibrium(mix)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("n_O2, T", [
+        (0.735, 4001.68), (0.74, 4001.74), (0.75, 4001.8), (0.76, 4001.74),
+        (0.765, 4001.69)])
+    def test_near_azeotrope(self, solver, n_O2, T):
+        # Close to the stoichiometric ratio, the composition of the vapor is nearly the
+        # same as the composition of the liquid, and convergence is slow
+        gas, *condensed = create_nasa_phases(
+            ["AL", "ALO", "ALO2", "AL2", "AL2O", "AL2O2", "O", "O2", "O3"],
+            ["AL(cr)", "AL(L)", "AL2O3(a)", "AL2O3(L)"])
+        mix = ct.Mixture([gas] + condensed)
+        mix.T = 300
+        mix.P = ct.one_atm
+        mix.species_moles = f"AL(cr):1.0, O2:{n_O2}"
+        mix.equilibrate("HP", solver=solver)
+        assert mix.T == approx(T, abs=0.05)
+        assert mix.element_moles("Al") == approx(1.0)
+        assert mix.element_moles("O") == approx(2 * n_O2)
+        assert mix.phase_moles(4) > 0.01
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("gas, condensed, T0, P, moles, T", [
+        (["B", "B2"], ["B(b)", "B(L)"], 926, 1260,
+         "B:2.45, B2:0.05773, B(b):5.551, B(L):0.1033", 3158.26),
+        (["B", "B2"], ["B(b)", "B(L)"], 679, 5.1e5,
+         "B:2.51, B2:1.81, B(b):4.2", 4679.1),
+        (["Na", "CL", "NaCL", "CL2", "Ar", "Na2CL2"],
+         ["NaCL(s)", "NaCL(L)", "Na(cr)", "Na(L)"], 437.72, 1.108e5,
+         "Na2CL2:1.7943", 1776.24),
+        (["O2", "Fe", "FeO", "O", "N2", "Ar"],
+         ["Fe(a)", "Fe(c)", "Fe(d)", "Fe(L)", "FeO(s)", "FeO(L)", "Fe2O3(s)",
+          "Fe3O4(s)"], 298.15, 1.286e5, "FeO:3.8721327", 3453.77),
+    ])
+    def test_condensing_vapor(self, solver, gas, condensed, T0, P, moles, T):
+        # Requires solving at temperatures close to or within the transition
+        mix = ct.Mixture(create_nasa_phases(gas, condensed))
+        mix.T = T0
+        mix.P = P
+        mix.species_moles = moles
+        mix.equilibrate("HP", solver=solver)
+        assert mix.T == approx(T, abs=0.05)
+        assert_at_equilibrium(mix, abs_tol=5e-4)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    @pytest.mark.parametrize("phase, T0", [
+        ("liquid", 279.9184), ("liquid", 279.9685), ("liquid", 290), ("gas", 279.9)
+    ])
+    def test_boiling(self, solver, phase, T0):
+        # Superheated liquid or supercooled vapor. In most of these cases, nearly all
+        # water remains in the initial phase.
+        gas, liquid = create_nasa_phases(["H2O"], ["H2O(L)"])
+        T_boil = 279.917205
+        gas.TP = liquid.TP = T_boil, 1000
+        h_gas = gas.enthalpy_mole
+        h_liquid = liquid.enthalpy_mole
+        initial = gas if phase == "gas" else liquid
+        initial.TP = T0, 1000
+        vapor_fraction = (initial.enthalpy_mole - h_liquid) / (h_gas - h_liquid)
+
+        mix = ct.Mixture([(gas, phase == "gas"), (liquid, phase == "liquid")])
+        mix.T = T0
+        mix.P = 1000
+        mix.equilibrate("HP", solver=solver)
+        assert mix.T == approx(T_boil, abs=1e-4)
+        assert mix.phase_moles(0) == approx(vapor_fraction, abs=1e-6)
+
+    def test_metastable_bounds(self):
+        # States found at temperatures away from the solution are not the equilibrium
+        phases = create_nasa_phases(
+            ["Fe", "O3", "FeO", "O", "O2"],
+            ["FeO(L)", "Fe(L)", "Fe3O4(s)", "FeO(s)", "Fe2O3(s)"])
+        mix = ct.Mixture(phases)
+        mix.T = 411.924
+        mix.P = 6395
+        mix.species_moles = "FeO:1"
+        mix.equilibrate("HP", solver="vcs")
+        assert mix.T == approx(2858.145, abs=0.01)
+        assert_at_equilibrium(mix, abs_tol=1e-4)
+
+    def test_gibbs_solver_failures(self):
+        # The 'gibbs' solver does not converge at some of the temperatures, and some of
+        # the steps are far above the limits of the data for the condensed phases
+        names = ["K_solid", "K_liquid", "KOH_a", "KOH_b", "KOH_liquid", "K2O2_solid",
+                 "K2O_solid", "KO2_solid", "ice", "liquid_water", "KOH_plasma"]
+        mix = ct.Mixture([ct.Solution("KOH.yaml", name) for name in names])
+        T = []
+        for solver in ("gibbs", "vcs"):
+            mix.T = 350
+            mix.P = ct.one_atm
+            mix.species_moles = "K:1.0, O2:1.0, H2:0.2"
+            mix.equilibrate("SP", solver=solver)
+            T.append(mix.T)
+        assert T[0] == approx(T[1], rel=1e-6)
 
     @pytest.mark.parametrize("XY, prop", [("HP", "enthalpy_mole"),
                                           ("SP", "entropy_mole")])

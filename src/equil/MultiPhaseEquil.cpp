@@ -27,6 +27,7 @@ MultiPhaseEquil::MultiPhaseEquil(MultiPhase* mix, bool start, int loglevel) : m_
     m_incl_species.resize(m_nsp_mix,1);
     m_incl_element.resize(m_nel_mix,1);
     for (size_t m = 0; m < m_nel_mix; m++) {
+        m_elementMoles.push_back(mix->elementMoles(m));
         string enm = mix->elementName(m);
         // element 'E' or 'e' represents an electron; this requires special
         // handling, so save its index for later use
@@ -100,6 +101,12 @@ MultiPhaseEquil::MultiPhaseEquil(MultiPhase* mix, bool start, int loglevel) : m_
         }
     }
 
+    if (m_nsp == 0) {
+        throw CanteraError("MultiPhaseEquil::MultiPhaseEquil",
+            "There are no species with valid thermo properties at T = {} K.",
+            m_mix->temperature());
+    }
+
     // some work arrays for internal use
     m_work.resize(m_nsp);
     m_work2.resize(m_nsp);
@@ -158,6 +165,7 @@ MultiPhaseEquil::MultiPhaseEquil(MultiPhase* mix, bool start, int loglevel) : m_
             for (size_t j = 0; j < m_nel; j++) {
                 m_moles[m_order[j]] += delta[j];
             }
+            removeNegativeMoles();
             updateMixMoles();
         }
         setInitialMoles(loglevel-1);
@@ -205,6 +213,20 @@ double MultiPhaseEquil::equilibrate(int XY, double err, int maxsteps, int loglev
                            maxsteps, error());
     }
     finish();
+
+    double total = 0.0;
+    for (double n : m_elementMoles) {
+        total += fabs(n);
+    }
+    for (size_t m = 0; m < m_nel_mix; m++) {
+        double change = m_mix->elementMoles(m) - m_elementMoles[m];
+        if (!(fabs(change) <= 1e-6 * total)) { // also handles NaN
+            throw CanteraError("MultiPhaseEquil::equilibrate",
+                "Solution does not conserve element {}: {} kmol instead of {} kmol",
+                m_mix->elementName(m), m_mix->elementMoles(m), m_elementMoles[m]);
+        }
+    }
+
     return error();
 }
 
@@ -215,6 +237,62 @@ void MultiPhaseEquil::updateMixMoles()
         m_work3[m_species[k]] = m_moles[k];
     }
     m_mix->setMoles(m_work3);
+}
+
+void MultiPhaseEquil::removeNegativeMoles()
+{
+    double total = 0.0;
+    for (double n : m_moles) {
+        total += fabs(n);
+    }
+    double minMoles = -1e-14 * total; // allow for roundoff
+    if (*std::min_element(m_moles.begin(), m_moles.end()) >= minMoles) {
+        return;
+    }
+
+    // Convert all species to components
+    for (size_t j = 0; j < nFree(); j++) {
+        for (size_t i = 0; i < m_nel; i++) {
+            moles(i) -= m_N(i, j) * moles(j + m_nel);
+        }
+        moles(j + m_nel) = 0.0;
+    }
+
+    // Replace each component that has a negative number of moles with a species whose
+    // formation increases it. This is the simplex method; selecting the species with
+    // the lowest index (Bland's rule) prevents it from cycling.
+    for (size_t n = 0; n < 100 * m_nsp; n++) {
+        size_t out = npos;
+        for (size_t i = 0; i < m_nel; i++) {
+            if (moles(i) < minMoles && (out == npos || m_order[i] < m_order[out])) {
+                out = i;
+            }
+        }
+        if (out == npos) {
+            return;
+        }
+        size_t in = npos;
+        for (size_t j = 0; j < nFree(); j++) {
+            if (m_N(out, j) > 1e-10
+                && (in == npos || m_order[j + m_nel] < m_order[in + m_nel])) {
+                in = j;
+            }
+        }
+        if (in == npos) {
+            break;
+        }
+        double dxi = -moles(out) / m_N(out, in);
+        for (size_t i = 0; i < m_nel; i++) {
+            moles(i) += m_N(i, in) * dxi;
+        }
+        moles(out) = 0.0;
+        moles(in + m_nel) = dxi;
+        vector<size_t> order = m_order;
+        std::swap(order[out], order[in + m_nel]);
+        getComponents(order);
+    }
+    throw CanteraError("MultiPhaseEquil::removeNegativeMoles",
+        "No composition of the included species has the specified element abundances.");
 }
 
 void MultiPhaseEquil::finish()

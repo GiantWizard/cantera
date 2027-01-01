@@ -117,6 +117,10 @@ protected:
     //! negativity constraints.
     int setInitialMoles(int loglevel = 0);
 
+    //! Modify the composition so that no species has negative moles, without
+    //! changing the element abundances.
+    void removeNegativeMoles();
+
     void computeN();
 
     //! Take one step in composition, given the gradient of G at the starting
@@ -182,6 +186,9 @@ protected:
     vector<int> m_lastsort;
     vector<int> m_dsoln;
     vector<int> m_incl_element, m_incl_species;
+
+    //! Moles of each element in the initial mixture [kmol]
+    vector<double> m_elementMoles;
 
     // Vector of indices for species that are included in the calculation.
     // This is used to exclude pure-phase species with invalid thermo data
