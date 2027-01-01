@@ -382,9 +382,48 @@ public:
     //! Main program to test whether a deleted phase should be brought
     //! back into existence
     /*!
+     * For given chemical potentials of the components, a phase can be formed if there
+     * is a composition where the sum of the mole fractions that are in equilibrium with
+     * the components, @f$ X_k = \exp(-\Delta G_k / RT) / \gamma_k @f$, is larger than
+     * one. The potentials of components that are not present are unknown. The phase is
+     * only stable if the sum is larger than one for all possible values, so these
+     * potentials are determined by minimizing the sum, which is a convex problem. At
+     * the minimum, forming the phase does not consume any of these components.
+     *
+     * The composition is saved as the creation mole numbers of the phase.
+     *
      * @param iph Phase id of the deleted phase
+     * @returns the minimum of the sum, minus one. The phase is stable if this is larger
+     *     than zero.
      */
     double vcs_phaseStabilityTest(const size_t iph);
+
+    //! `true` if species `k` contains an element that is not part of the mixture, which
+    //! means that it can not be formed
+    bool hasAbsentElement(size_t k) const;
+
+    //! Check whether all formation reactions of the noncomponent species are at
+    //! equilibrium in the current state.
+    /**
+     * The solver can stop before reaching equilibrium if a species can only be formed
+     * from a component with zero moles, or together with a component that is part of a
+     * phase that is not present.
+     */
+    bool atEquilibrium() const;
+
+    //! Estimate how far the current state is from equilibrium, as the largest decrease
+    //! in the Gibbs energy due to a single formation reaction.
+    /**
+     * This is the product of the driving force and the extent of the reaction where
+     * one of the species is used up, divided by RT and the total number of moles. In
+     * contrast to atEquilibrium(), reactions of species that are only present in
+     * negligible amounts are not significant.
+     */
+    double excessGibbs() const;
+
+    //! Dimensionless change in Gibbs energy for the formation reaction `irxn`. If the
+    //! phase is not present, this applies to the formation of the pure species.
+    double formationDeltaG(size_t irxn) const;
 
     //! Check whether a phase should be excluded at the current temperature, see
     //! MultiPhase::excludedByTemperature(). Does not apply to phases where the unknown
@@ -599,6 +638,12 @@ public:
     double vcs_Total_Gibbs(span<const double> w, span<const double> fe,
                            span<const double> tPhMoles);
 
+    //! Total nondimensional Gibbs free energy of the current state, including the
+    //! penalty for phases that are excluded based on their temperature limits
+    double totalGibbs() {
+        return vcs_Total_Gibbs(m_molNumSpecies_old, m_feSpecies_old, m_tPhaseMoles_old);
+    }
+
     //! Fully specify the problem to be solved
     void vcs_prob_specifyFully();
 
@@ -788,6 +833,20 @@ private:
      *        VCS_STATECALC_OLD).
      */
     void vcs_updateMolNumVolPhases(const int stateCalc);
+
+    //! Update the mole numbers by solving for the extents of all reactions together.
+    /*!
+     * vcs_RxnStepSizes() calculates the step for each formation reaction independently.
+     * This converges slowly if the reactions are strongly coupled, for example if two
+     * solutions containing the same species are in equilibrium over a narrow
+     * temperature range. This function takes a Newton step for the minimization of the
+     * Gibbs energy instead, where the composition dependence of the activity
+     * coefficients is neglected. The state is not changed if the step does not decrease
+     * the Gibbs energy.
+     *
+     * @since New in %Cantera 4.0.
+     */
+    void vcs_coupledStep();
 
     // Helper functions used internally by vcs_solve_TP
     void solve_tp_component_calc(bool& allMinorZeroedSpecies);
@@ -1045,6 +1104,10 @@ public:
      * a constant from thereon. units = kmoles
      */
     vector<double> m_elemAbundancesGoal;
+
+    //! Total number of kmoles in the initial state. All mole numbers used by the solver
+    //! are relative to this value.
+    double m_moleScale = 1.0;
 
     //! Total number of kmoles in all phases
     /*!

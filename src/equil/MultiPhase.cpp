@@ -421,22 +421,25 @@ namespace {
 
 struct EquilPhaseGuard
 {
-    explicit EquilPhaseGuard(MultiPhase& mix) : m_mix(mix)
+    explicit EquilPhaseGuard(MultiPhase& mix)
     {
-        for (size_t ip = 0; ip < m_mix.nPhases(); ++ip) {
-            m_mix.phase(ip).beginEquilibrate();
+        for (size_t ip = 0; ip < mix.nPhases(); ++ip) {
+            m_phases.push_back(&mix.phase(ip));
+            m_phases.back()->beginEquilibrate();
         }
     }
 
     ~EquilPhaseGuard()
     {
-        for (size_t ip = 0; ip < m_mix.nPhases(); ++ip) {
-            m_mix.phase(ip).endEquilibrate();
+        // Do not use MultiPhase::phase() here. It updates the state of the phase, which
+        // can throw an exception.
+        for (ThermoPhase* phase : m_phases) {
+            phase->endEquilibrate();
         }
     }
 
 private:
-    MultiPhase& m_mix;
+    vector<ThermoPhase*> m_phases;
 };
 
 } // namespace

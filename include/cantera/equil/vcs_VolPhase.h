@@ -275,6 +275,10 @@ public:
     //! Returns whether the phase is an ideal solution phase
     bool isIdealSoln() const;
 
+    //! Smallest mole fraction of the solvent (species 0) where the activity model is
+    //! meaningful. Zero for phases that do not use the molality scale.
+    double minSolventFraction() const;
+
     //! Return the index of the species that represents the the voltage of the
     //! phase
     size_t phiVarIndex() const;

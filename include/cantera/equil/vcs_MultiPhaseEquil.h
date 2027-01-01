@@ -249,7 +249,7 @@ protected:
      * VCS_SOLVE will have different ordering for species and element constraints
      * than this object.
      */
-    VCS_SOLVE m_vsolve;
+    unique_ptr<VCS_SOLVE> m_vsolve;
 };
 
 }

@@ -14,6 +14,9 @@
 #include "cantera/thermo/Species.h"
 #include "cantera/thermo/speciesThermoTypes.h"
 #include "cantera/thermo/ThermoPhase.h"
+#include "cantera/numerics/eigen_dense.h"
+
+#include <numeric>
 
 using namespace std;
 
@@ -39,6 +42,71 @@ void printProgress(const vector<string>& spName, const vector<double>& soln,
         sum += soln[k] * ff[k];
     }
     plogf(" ---  Total sum to be minimized = %g\n", sum);
+}
+
+//! Find the values of `lambda` which minimize the sum of `X[k] = exp(b + A * lambda)`
+//! using Newton's method, where the step size is determined by a line search.
+/*!
+ * @param A  Coefficient matrix
+ * @param b  Values of ln(X) for `lambda = 0`
+ * @param upper  Upper limits for `lambda`
+ * @param[in,out] lambda  Initial estimate; replaced by the solution
+ * @param[out] X  Values at the solution, normalized so that their sum is 1
+ * @returns the logarithm of the sum. If there is no minimum because the sum approaches
+ *     zero, iteration stops when this is less than -50.
+ */
+double minimizeLogSum(const Eigen::MatrixXd& A, const Eigen::VectorXd& b,
+                      const Eigen::VectorXd& upper, Eigen::VectorXd& lambda,
+                      Eigen::VectorXd& X)
+{
+    auto evaluate = [&](const Eigen::VectorXd& x) {
+        X = b + A * x;
+        double maxLog = X.maxCoeff();
+        X = (X.array() - maxLog).exp();
+        double sum = X.sum();
+        X /= sum;
+        return maxLog + log(sum);
+    };
+    double logSum = evaluate(lambda);
+    for (int n = 0; n < 200 && logSum > -50; n++) {
+        Eigen::VectorXd gradient = A.transpose() * X;
+        Eigen::MatrixXd hessian = A.transpose() * X.asDiagonal() * A;
+        for (Eigen::Index i = 0; i < lambda.size(); i++) {
+            if (lambda[i] >= upper[i] && gradient[i] < 0.0) {
+                // Limited by the upper bound
+                gradient[i] = 0.0;
+                hessian.row(i).setZero();
+                hessian.col(i).setZero();
+            }
+            hessian(i, i) += 1e-14;
+        }
+        if (gradient.size() == 0 || gradient.lpNorm<Eigen::Infinity>() < 1e-12) {
+            break;
+        }
+        Eigen::VectorXd step = -hessian.ldlt().solve(gradient);
+        auto next = [&](double alpha) -> Eigen::VectorXd {
+            return (lambda + alpha * step).cwiseMin(upper);
+        };
+        // Reduce the step until the sum decreases, or extend it while this is useful
+        double alpha = 1.0;
+        double trial = evaluate(next(alpha));
+        while (trial >= logSum && alpha > 1e-10) {
+            alpha *= 0.5;
+            trial = evaluate(next(alpha));
+        }
+        if (trial >= logSum) {
+            break; // Limited by roundoff
+        }
+        for (double longer = evaluate(next(2 * alpha)); longer < trial && trial > -50;
+             longer = evaluate(next(2 * alpha))) {
+            alpha *= 2;
+            trial = longer;
+        }
+        lambda = next(alpha);
+        logSum = evaluate(lambda);
+    }
+    evaluate(lambda);
+    return logSum;
 }
 
 } // anonymous namespace
@@ -123,6 +191,19 @@ VCS_SOLVE::VCS_SOLVE(MultiPhase* mphase, int printLvl) :
 
     m_PMVolumeSpecies.resize(m_nsp, 0.0);
 
+    // The tolerances of the solver are meant for mole numbers of order one
+    double totalMoles = 0.0;
+    for (size_t i = 0; i < m_numPhases; i++) {
+        totalMoles += mphase->phaseMoles(i);
+    }
+    if (totalMoles > 0.0) {
+        m_moleScale = totalMoles;
+    }
+    if (m_printLvl > 0) {
+        plogf("VCS_SOLVE: mole numbers are relative to a total of %g kmol\n",
+              m_moleScale);
+    }
+
     // counters kept within vcs
     m_VCount = new VCS_COUNTERS();
     vcs_counters_init(1);
@@ -156,8 +237,8 @@ VCS_SOLVE::VCS_SOLVE(MultiPhase* mphase, int printLvl) :
             // Transfer the type of unknown
             m_speciesUnknownType[kT] = VolPhase->speciesUnknownType(k);
             if (m_speciesUnknownType[kT] == VCS_SPECIES_TYPE_MOLNUM) {
-                // Set the initial number of kmoles of the species
-                m_molNumSpecies_old[kT] = mphase->speciesMoles(kT);
+                // Set the initial number of moles of the species
+                m_molNumSpecies_old[kT] = mphase->speciesMoles(kT) / m_moleScale;
              } else if (m_speciesUnknownType[kT] == VCS_SPECIES_TYPE_INTERFACIALVOLTAGE) {
                 m_molNumSpecies_old[kT] = tPhase->electricPotential();
              } else {
@@ -422,7 +503,7 @@ size_t VCS_SOLVE::vcs_popPhaseID()
                 // cause its only containing species to be selected as a component with
                 // zero moles, making its phase dead while still in the component basis.
                 // Such phases can never be popped.
-                if (kspec < m_numComponents) {
+                if (kspec < m_numComponents || hasAbsentElement(kspec)) {
                     continue;
                 }
                 size_t irxn = kspec - m_numComponents;
@@ -518,11 +599,11 @@ int VCS_SOLVE::vcs_popPhaseRxnStepSizes(const size_t iphasePop)
                 s -= pow(m_deltaMolNumPhase(j,irxn), 2) / m_tPhaseMoles_old[j];
             }
         }
-        if (s != 0.0) {
+        if (s > 0.0) {
             s = vcs_Hessian_diag_adj(irxn, s);
             m_deltaMolNumSpecies[kspec] = -m_deltaGRxn_new[irxn] / s;
         } else {
-            // Ok, s is equal to zero. We can not apply a sophisticated theory
+            // Ok, s is equal to zero, or negative due to roundoff. We can not apply a sophisticated theory
             // to birth the phase. Just pick a small delta and go with it.
             m_deltaMolNumSpecies[kspec] = tPhaseMoles;
         }
@@ -595,7 +676,7 @@ int VCS_SOLVE::vcs_popPhaseRxnStepSizes(const size_t iphasePop)
             } else {
                 if (m_elType[j] == VCS_ELEM_TYPE_ABSPOS) {
                     size_t jph = m_phaseID[j];
-                    if ((jph != iphasePop) && (!m_SSPhase[j])) {
+                    if (jph != iphasePop) {
                         double fdeltaJ = fabs(deltaJ);
                         if (m_molNumSpecies_old[j] > 0.0) {
                             ratioComp = std::max(ratioComp, fdeltaJ/ m_molNumSpecies_old[j]);
@@ -607,8 +688,8 @@ int VCS_SOLVE::vcs_popPhaseRxnStepSizes(const size_t iphasePop)
 
         // We may have greatly underestimated the deltaMoles for the phase pop
         // Here we create a damp > 1 to account for this possibility. We adjust
-        // upwards to make sure that a component in an existing multispecies
-        // phase is modified by a factor of 1/1000.
+        // upwards to make sure that a component in an existing phase is
+        // modified by a factor of 1/1000.
         if (ratioComp > 1.0E-30 && ratioComp < 0.001) {
             damp = 0.001 / ratioComp;
         }
@@ -732,7 +813,9 @@ size_t VCS_SOLVE::vcs_RxnStepSizes(int& forceComponentCalc, size_t& kSpecial)
                         s -= pow(m_deltaMolNumPhase(j,irxn), 2) / m_tPhaseMoles_old[j];
                     }
                 }
-                if (s != 0.0) {
+                // Can be zero, or negative due to roundoff, if there is only one
+                // species with nonzero moles in a phase
+                if (s > 0.0) {
                     // Take into account of the derivatives of the activity
                     // coefficients with respect to the mole numbers, even in
                     // our diagonal approximation.
@@ -871,265 +954,348 @@ size_t VCS_SOLVE::vcs_RxnStepSizes(int& forceComponentCalc, size_t& kSpecial)
     return iphDel;
 }
 
+bool VCS_SOLVE::hasAbsentElement(size_t k) const
+{
+    for (size_t j = 0; j < m_nelem; j++) {
+        if (m_elType[j] == VCS_ELEM_TYPE_ABSPOS && m_elemAbundancesGoal[j] == 0.0
+            && m_formulaMatrix(k, j) != 0.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void VCS_SOLVE::vcs_coupledStep()
+{
+    // Properties of minor species are not updated in all iterations
+    vcs_setFlagsVolPhases(false, VCS_STATECALC_OLD);
+    vcs_dfe(VCS_STATECALC_OLD, 0, 0, m_nsp);
+    vcs_deltag(0, false, VCS_STATECALC_OLD);
+
+    // Consider the reactions where all species are present
+    vector<size_t> rxns;
+    for (size_t irxn = 0; irxn < m_numRxnRdc; irxn++) {
+        size_t k = irxn + m_numComponents;
+        bool present = m_molNumSpecies_old[k] > 0.0
+                       && m_speciesUnknownType[k] == VCS_SPECIES_TYPE_MOLNUM;
+        for (size_t j = 0; j < m_numComponents && present; j++) {
+            present = m_stoichCoeffRxnMatrix(j, irxn) == 0.0
+                      || (m_molNumSpecies_old[j] > 0.0
+                          && m_speciesUnknownType[j] == VCS_SPECIES_TYPE_MOLNUM);
+        }
+        if (present) {
+            rxns.push_back(irxn);
+        }
+    }
+    if (rxns.empty()) {
+        return;
+    }
+
+    // Second derivatives of the Gibbs energy with respect to the extents of reaction,
+    // written as A^T * A - B^T * B, where the rows of A are species and those of B are
+    // phases
+    size_t n = rxns.size();
+    Eigen::MatrixXd A = Eigen::MatrixXd::Zero(m_numComponents + n, n);
+    Eigen::MatrixXd B = Eigen::MatrixXd::Zero(m_numPhases, n);
+    Eigen::VectorXd deltaG(n);
+    for (size_t i = 0; i < n; i++) {
+        size_t irxn = rxns[i];
+        size_t k = irxn + m_numComponents;
+        deltaG[i] = m_deltaGRxn_old[irxn];
+        A(m_numComponents + i, i) = 1.0 / sqrt(m_molNumSpecies_old[k]);
+        for (size_t j = 0; j < m_numComponents; j++) {
+            if (m_stoichCoeffRxnMatrix(j, irxn) != 0.0) {
+                A(j, i) = m_stoichCoeffRxnMatrix(j, irxn)
+                          / sqrt(m_molNumSpecies_old[j]);
+            }
+        }
+        for (size_t p = 0; p < m_numPhases; p++) {
+            if (m_tPhaseMoles_old[p] > 0.0) {
+                B(p, i) = m_deltaMolNumPhase(p, irxn) / sqrt(m_tPhaseMoles_old[p]);
+            }
+        }
+    }
+    Eigen::VectorXd scale = A.colwise().norm().cwiseInverse();
+    A = A * scale.asDiagonal();
+    B = B * scale.asDiagonal();
+    Eigen::LLT<Eigen::MatrixXd> hessian(A.transpose() * A - B.transpose() * B);
+    if (hessian.info() != Eigen::Success) {
+        return;
+    }
+    Eigen::VectorXd extent = -hessian.solve(deltaG.cwiseProduct(scale));
+    extent = extent.cwiseProduct(scale);
+
+    m_deltaMolNumSpecies.assign(m_nsp, 0.0);
+    m_deltaPhaseMoles.assign(m_numPhases, 0.0);
+    for (size_t i = 0; i < n; i++) {
+        size_t irxn = rxns[i];
+        m_deltaMolNumSpecies[irxn + m_numComponents] = extent[i];
+        for (size_t j = 0; j < m_numComponents; j++) {
+            m_deltaMolNumSpecies[j] += m_stoichCoeffRxnMatrix(j, irxn) * extent[i];
+        }
+        for (size_t p = 0; p < m_numPhases; p++) {
+            m_deltaPhaseMoles[p] += m_deltaMolNumPhase(p, irxn) * extent[i];
+        }
+    }
+    // Keep all species present
+    double damping = 1.0;
+    for (size_t k = 0; k < m_numSpeciesRdc; k++) {
+        if (m_deltaMolNumSpecies[k] < 0.0) {
+            double ratio = -m_molNumSpecies_old[k] / m_deltaMolNumSpecies[k];
+            damping = std::min(damping, 0.95 * ratio);
+        }
+    }
+
+    double Gold = vcs_Total_Gibbs(m_molNumSpecies_old, m_feSpecies_old,
+                                  m_tPhaseMoles_old);
+    bool accept = false;
+    for (int i = 0; i < 4 && !accept; i++, damping *= 0.3) {
+        for (size_t k = 0; k < m_nsp; k++) {
+            m_molNumSpecies_new[k] = m_molNumSpecies_old[k]
+                                     + damping * m_deltaMolNumSpecies[k];
+        }
+        for (size_t p = 0; p < m_numPhases; p++) {
+            m_tPhaseMoles_new[p] = m_tPhaseMoles_old[p]
+                                   + damping * m_deltaPhaseMoles[p];
+        }
+        vcs_setFlagsVolPhases(false, VCS_STATECALC_NEW);
+        try {
+            vcs_dfe(VCS_STATECALC_NEW, 0, 0, m_nsp);
+        } catch (const CanteraError&) {
+            continue; // Composition without a solution for the equation of state
+        }
+        double Gnew = vcs_Total_Gibbs(m_molNumSpecies_new, m_feSpecies_new,
+                                      m_tPhaseMoles_new);
+        accept = Gnew <= Gold + 1e-14 * fabs(Gold);
+    }
+    if (accept) {
+        vcs_updateMolNumVolPhases(VCS_STATECALC_NEW);
+        m_tPhaseMoles_old = m_tPhaseMoles_new;
+        m_molNumSpecies_old = m_molNumSpecies_new;
+    }
+    vcs_setFlagsVolPhases(false, VCS_STATECALC_OLD);
+    vcs_dfe(VCS_STATECALC_OLD, 0, 0, m_nsp);
+    vcs_deltag(0, false, VCS_STATECALC_OLD);
+}
+
+bool VCS_SOLVE::atEquilibrium() const
+{
+    for (size_t irxn = 0; irxn < m_numRxnTot; irxn++) {
+        size_t k = irxn + m_numComponents;
+        if (m_speciesUnknownType[k] == VCS_SPECIES_TYPE_INTERFACIALVOLTAGE
+            || hasAbsentElement(k)) {
+            continue;
+        }
+        double deltaG = formationDeltaG(irxn);
+        bool present = m_molNumSpecies_old[k] > 1e-10 * m_totalMolNum;
+        if (!std::isfinite(deltaG) || deltaG < -1e-4 || (deltaG > 1e-4 && present)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+double VCS_SOLVE::formationDeltaG(size_t irxn) const
+{
+    size_t k = irxn + m_numComponents;
+    bool exists = m_tPhaseMoles_old[m_phaseID[k]] > 0.0;
+    double deltaG = exists ? m_feSpecies_old[k] : m_SSfeSpecies[k];
+    for (size_t j = 0; j < m_numComponents; j++) {
+        deltaG += m_stoichCoeffRxnMatrix(j, irxn) * m_feSpecies_old[j];
+    }
+    return deltaG;
+}
+
+double VCS_SOLVE::excessGibbs() const
+{
+    double excess = 0.0;
+    for (size_t irxn = 0; irxn < m_numRxnTot; irxn++) {
+        size_t k = irxn + m_numComponents;
+        if (m_speciesUnknownType[k] == VCS_SPECIES_TYPE_INTERFACIALVOLTAGE
+            || hasAbsentElement(k)) {
+            continue;
+        }
+        double phaseMoles = m_tPhaseMoles_old[m_phaseID[k]];
+        bool needsSolvent = m_VolPhaseList[m_phaseID[k]]->minSolventFraction() > 0.0;
+        if (phaseMoles <= 0.0 && (needsSolvent || m_chargeSpecies[k] != 0.0)) {
+            // Solutes can not be formed without the solvent, or ions without their
+            // counterions
+            continue;
+        }
+        double deltaG = formationDeltaG(irxn);
+        // Extent of the reaction where the first species is used up
+        double direction = (deltaG < 0.0) ? 1.0 : -1.0;
+        double extent = (deltaG < 0.0) ? BigNumber : m_molNumSpecies_old[k];
+        for (size_t j = 0; j < m_numComponents; j++) {
+            double rate = -direction * m_stoichCoeffRxnMatrix(j, irxn);
+            if (rate > 1e-10
+                && m_speciesUnknownType[j] != VCS_SPECIES_TYPE_INTERFACIALVOLTAGE) {
+                extent = std::min(extent, m_molNumSpecies_old[j] / rate);
+            }
+        }
+        if (deltaG < 0.0 && phaseMoles > 0.0 && !m_SSPhase[k]) {
+            // The amount formed is also limited by the mole fraction at equilibrium
+            double logX = m_feSpecies_old[k] - m_SSfeSpecies[k] - deltaG;
+            extent = std::min(extent, phaseMoles * exp(std::min(logX, 50.0)));
+        }
+        if (std::isfinite(deltaG)) {
+            excess = std::max(excess, fabs(deltaG) * extent / m_totalMolNum);
+        }
+    }
+    return excess;
+}
+
 double VCS_SOLVE::vcs_phaseStabilityTest(const size_t iph)
 {
-    // We will use the _new state calc here
     vcs_VolPhase* Vphase = m_VolPhaseList[iph].get();
     const size_t nsp = Vphase->nSpecies();
-    int minNumberIterations = 3;
-    if (nsp <= 1) {
-        minNumberIterations = 1;
+    if (m_debug_print_lvl >= 1) {
+        plogf("   --- vcs_phaseStabilityTest() called for phase %d\n", iph);
     }
 
-    // We will do a full Newton calculation later, but for now, ...
-    bool doSuccessiveSubstitution = true;
-    double funcPhaseStability;
-    vector<double> X_est(nsp, 0.0);
-    vector<double> delFrac(nsp, 0.0);
-    vector<double> E_phi(nsp, 0.0);
-    vector<double> fracDelta_old(nsp, 0.0);
-    vector<double> fracDelta_raw(nsp, 0.0);
-    vector<size_t> creationGlobalRxnNumbers(nsp, npos);
-    m_deltaGRxn_Deficient = m_deltaGRxn_old;
-    vector<double> feSpecies_Deficient = m_feSpecies_old;
-
-    // get the activity coefficients
-    Vphase->sendToVCS_ActCoeff(VCS_STATECALC_OLD, m_actCoeffSpecies_new);
-
-    // Get the stored estimate for the composition of the phase if
-    // it gets created
-    vector<double> fracDelta_new(nsp, 0.0);
-    const auto& storedDelta = Vphase->creationMoleNumbers(creationGlobalRxnNumbers);
-    copy(storedDelta.begin(), storedDelta.end(), fracDelta_new.begin());
-
-    vector<size_t> componentList;
+    vector<size_t> formed; // Species that are not components
+    vector<bool> possible(nsp);
     for (size_t k = 0; k < nsp; k++) {
         size_t kspec = Vphase->spGlobalIndexVCS(k);
-        if (kspec < m_numComponents) {
-            componentList.push_back(k);
+        possible[k] = !hasAbsentElement(kspec);
+        if (possible[k] && kspec >= m_numComponents) {
+            formed.push_back(k);
+        }
+    }
+    if (formed.empty()) {
+        return -1.0;
+    }
+
+    // The potentials of components that are not present are not determined by the
+    // current state of the mixture. Find the values where the formation of this phase
+    // does not consume these components. If a component is part of another phase, its
+    // potential can not be larger than the value for this phase.
+    vector<size_t> absent;
+    const double smallMoles = 1e-13 * m_totalMolNum;
+    for (size_t j = 0; j < m_numComponents; j++) {
+        if (m_speciesUnknownType[j] != VCS_SPECIES_TYPE_INTERFACIALVOLTAGE
+            && (m_molNumSpecies_old[j] <= 0.0
+                || m_tPhaseMoles_old[m_phaseID[j]] <= smallMoles)) {
+            absent.push_back(j);
         }
     }
 
-    double normUpdate = 0.1 * vcs_l2norm(fracDelta_new);
-    double damp = 1.0E-2;
-
-    if (doSuccessiveSubstitution) {
-        int KP = 0;
-        if (m_debug_print_lvl >= 2) {
-            plogf("   --- vcs_phaseStabilityTest() called\n");
-            plogf("   ---  Its   X_old[%2d]  FracDel_old[%2d]  deltaF[%2d] FracDel_new[%2d]"
-                  "  normUpdate     damp     FuncPhaseStability\n", KP, KP, KP, KP);
-            plogf("   --------------------------------------------------------------"
-                  "--------------------------------------------------------\n");
-        } else if (m_debug_print_lvl == 1) {
-            plogf("   --- vcs_phaseStabilityTest() called for phase %d\n", iph);
-        }
-
+    // Derivatives of ln(X_k) with respect to these potentials
+    Eigen::MatrixXd A = Eigen::MatrixXd::Zero(nsp, absent.size());
+    Eigen::VectorXd upper = Eigen::VectorXd::Zero(absent.size());
+    for (size_t i = 0; i < absent.size(); i++) {
         for (size_t k = 0; k < nsp; k++) {
-            if (fracDelta_new[k] < 1.0E-13) {
-               fracDelta_new[k] =1.0E-13;
+            size_t kspec = Vphase->spGlobalIndexVCS(k);
+            if (kspec == absent[i]) {
+                A(k, i) = possible[k] ? 1.0 : 0.0;
+                upper[i] = BigNumber;
+            } else if (possible[k] && kspec >= m_numComponents) {
+                A(k, i) = -m_stoichCoeffRxnMatrix(absent[i], kspec - m_numComponents);
             }
         }
-        bool converged = false;
-        double dirProd = 0.0;
-        for (int its = 0; its < 200 && (!converged); its++) {
-            double dampOld = damp;
-            double normUpdateOld = normUpdate;
-            fracDelta_old = fracDelta_new;
-            double dirProdOld = dirProd;
+    }
 
-            // Given a set of fracDelta's, we calculate the fracDelta's
-            // for the component species, if any
-            for (size_t i = 0; i < componentList.size(); i++) {
-                size_t kc = componentList[i];
-                size_t kc_spec = Vphase->spGlobalIndexVCS(kc);
-                fracDelta_old[kc] = 0.0;
-                for (size_t k = 0; k < nsp; k++) {
-                    size_t kspec = Vphase->spGlobalIndexVCS(k);
-                    if (kspec >= m_numComponents) {
-                        size_t irxn = kspec - m_numComponents;
-                        fracDelta_old[kc] += m_stoichCoeffRxnMatrix(kc_spec,irxn) * fracDelta_old[k];
-                    }
-                }
-            }
+    // Values without the modifications made by vcs_deltag() for reactions which consume
+    // a component with zero moles
+    m_deltaGRxn_Deficient = m_deltaGRxn_old;
+    for (size_t k : formed) {
+        size_t kspec = Vphase->spGlobalIndexVCS(k);
+        size_t irxn = kspec - m_numComponents;
+        m_deltaGRxn_Deficient[irxn] = m_feSpecies_old[kspec];
+        for (size_t j = 0; j < m_numComponents; j++) {
+            m_deltaGRxn_Deficient[irxn] +=
+                m_stoichCoeffRxnMatrix(j, irxn) * m_feSpecies_old[j];
+        }
+    }
 
-            // Now, calculate the predicted mole fractions, X_est[k]
-            double sumFrac = 0.0;
-            for (size_t k = 0; k < nsp; k++) {
-                sumFrac += fracDelta_old[k];
-            }
-            // Necessary because this can be identically zero. -> we need to fix
-            // this algorithm!
-            if (sumFrac <= 0.0) {
-                sumFrac = 1.0;
-            }
-            double sum_Xcomp = 0.0;
-            for (size_t k = 0; k < nsp; k++) {
-                X_est[k] = fracDelta_old[k] / sumFrac;
-                if (Vphase->spGlobalIndexVCS(k) < m_numComponents) {
-                    sum_Xcomp += X_est[k];
-                }
-            }
+    // Initial estimate for the composition, used to evaluate the activity coefficients
+    vector<size_t> creationGlobalRxnNumbers(nsp, npos);
+    const auto& stored = Vphase->creationMoleNumbers(creationGlobalRxnNumbers);
+    vector<double> X(stored.begin(), stored.end());
+    double sum = 0.0;
+    for (double& x : X) {
+        x = std::max(x, 1e-13);
+        sum += x;
+    }
+    for (double& x : X) {
+        x /= sum;
+    }
 
-            // Feed the newly formed estimate of the mole fractions back into the
-            // ThermoPhase object
-            Vphase->setMoleFractionsState(0.0, X_est, VCS_STATECALC_PHASESTABILITY);
-
-            // get the activity coefficients
+    Eigen::VectorXd lambda = Eigen::VectorXd::Zero(absent.size());
+    Eigen::VectorXd logX0 = Eigen::VectorXd::Zero(nsp);
+    Eigen::VectorXd Xnew(nsp);
+    double logSum = 0.0;
+    double damp = 1.0;
+    double lastChange = BigNumber;
+    for (int n = 0; n < 200; n++) {
+        try {
+            Vphase->setMoleFractionsState(0.0, X, VCS_STATECALC_PHASESTABILITY);
             Vphase->sendToVCS_ActCoeff(VCS_STATECALC_OLD, m_actCoeffSpecies_new);
-
-            // First calculate altered chemical potentials for component species
-            // belonging to this phase.
-            for (size_t i = 0; i < componentList.size(); i++) {
-                size_t kc = componentList[i];
-                size_t kc_spec = Vphase->spGlobalIndexVCS(kc);
-                double moleFrac = std::max(X_est[kc], VCS_DELETE_MINORSPECIES_CUTOFF);
-                feSpecies_Deficient[kc_spec] = m_feSpecies_old[kc_spec]
-                    + log(m_actCoeffSpecies_new[kc_spec] * moleFrac);
-            }
-
-            for (size_t i = 0; i < componentList.size(); i++) {
-                size_t kc_spec = Vphase->spGlobalIndexVCS(componentList[i]);
-                for (size_t k = 0; k < Vphase->nSpecies(); k++) {
-                    size_t kspec = Vphase->spGlobalIndexVCS(k);
-                    if (kspec >= m_numComponents) {
-                        size_t irxn = kspec - m_numComponents;
-                        if (i == 0) {
-                            m_deltaGRxn_Deficient[irxn] = m_deltaGRxn_old[irxn];
-                        }
-                        if (m_stoichCoeffRxnMatrix(kc_spec,irxn) != 0.0) {
-                            m_deltaGRxn_Deficient[irxn] +=
-                                m_stoichCoeffRxnMatrix(kc_spec,irxn) * (feSpecies_Deficient[kc_spec]- m_feSpecies_old[kc_spec]);
-                        }
-                    }
-                }
-            }
-
-            // Calculate the E_phi's
-            double sum = 0.0;
-            funcPhaseStability = sum_Xcomp - 1.0;
-            for (size_t k = 0; k < nsp; k++) {
-                size_t kspec = Vphase->spGlobalIndexVCS(k);
-                if (kspec >= m_numComponents) {
-                    size_t irxn = kspec - m_numComponents;
-                    double deltaGRxn = clip(m_deltaGRxn_Deficient[irxn], -50.0, 50.0);
-                    E_phi[k] = std::exp(-deltaGRxn) / m_actCoeffSpecies_new[kspec];
-                    sum += E_phi[k];
-                    funcPhaseStability += E_phi[k];
-                } else {
-                    E_phi[k] = 0.0;
-                }
-            }
-
-            // Calculate the raw estimate of the new fracs
-            for (size_t k = 0; k < nsp; k++) {
-                size_t kspec = Vphase->spGlobalIndexVCS(k);
-                double b = E_phi[k] / sum * (1.0 - sum_Xcomp);
-                if (kspec >= m_numComponents) {
-                    fracDelta_raw[k] = b;
-                }
-            }
-
-            // Given a set of fracDelta's, we calculate the fracDelta's
-            // for the component species, if any
-            for (size_t i = 0; i < componentList.size(); i++) {
-                size_t kc = componentList[i];
-                size_t kc_spec = Vphase->spGlobalIndexVCS(kc);
-                fracDelta_raw[kc] = 0.0;
-                for (size_t k = 0; k < nsp; k++) {
-                    size_t kspec = Vphase->spGlobalIndexVCS(k);
-                    if (kspec >= m_numComponents) {
-                        size_t irxn = kspec - m_numComponents;
-                        fracDelta_raw[kc] += m_stoichCoeffRxnMatrix(kc_spec,irxn) * fracDelta_raw[k];
-                    }
-                }
-            }
-
-            // Now possibly dampen the estimate.
-            for (size_t k = 0; k < nsp; k++) {
-                delFrac[k] = fracDelta_raw[k] - fracDelta_old[k];
-            }
-            normUpdate = vcs_l2norm(delFrac);
-
-            dirProd = 0.0;
-            for (size_t k = 0; k < nsp; k++) {
-                dirProd += fracDelta_old[k] * delFrac[k];
-            }
-            bool crossedSign = false;
-            if (dirProd * dirProdOld < 0.0) {
-                crossedSign = true;
-            }
-
-            damp = 0.5;
-            if (dampOld < 0.25) {
-                damp = 2.0 * dampOld;
-            }
-            if (crossedSign) {
-                if (normUpdate *1.5 > normUpdateOld) {
-                    damp = 0.5 * dampOld;
-                } else if (normUpdate *2.0 > normUpdateOld) {
-                    damp = 0.8 * dampOld;
-                }
-            } else {
-                if (normUpdate > normUpdateOld * 2.0) {
-                    damp = 0.6 * dampOld;
-                } else if (normUpdate > normUpdateOld * 1.2) {
-                    damp = 0.9 * dampOld;
-                }
-            }
-
-            for (size_t k = 0; k < nsp; k++) {
-                if (fabs(damp * delFrac[k]) > 0.3*fabs(fracDelta_old[k])) {
-                    damp = std::max(0.3*fabs(fracDelta_old[k]) / fabs(delFrac[k]),
-                                    1.0E-8/fabs(delFrac[k]));
-                }
-                if (delFrac[k] < 0.0 && 2.0 * damp * (-delFrac[k]) > fracDelta_old[k]) {
-                    damp = fracDelta_old[k] / (2.0 * -delFrac[k]);
-                }
-                if (delFrac[k] > 0.0 && 2.0 * damp * delFrac[k] > fracDelta_old[k]) {
-                    damp = fracDelta_old[k] / (2.0 * delFrac[k]);
-                }
-            }
-            damp = std::max(damp, 0.000001);
-            for (size_t k = 0; k < nsp; k++) {
-                fracDelta_new[k] = fracDelta_old[k] + damp * delFrac[k];
-            }
-
-            if (m_debug_print_lvl >= 2) {
-                plogf("  --- %3d %12g %12g %12g %12g %12g %12g %12g\n", its, X_est[KP], fracDelta_old[KP],
-                      delFrac[KP], fracDelta_new[KP], normUpdate, damp, funcPhaseStability);
-            }
-
-            if (normUpdate < 1.0E-5 * damp) {
-                converged = true;
-                if (its < minNumberIterations) {
-                    converged = false;
-                }
-            }
+        } catch (const CanteraError&) {
+            // The phase cannot form with a composition where its equation of state
+            // does not have a solution
+            Vphase->setMoleFractionsState(0.0, stored, VCS_STATECALC_PHASESTABILITY);
+            return -1.0;
         }
-
-        if (converged) {
-            // Save the final optimized stated back into the VolPhase object for later use
-            Vphase->setMoleFractionsState(0.0, X_est, VCS_STATECALC_PHASESTABILITY);
-
-            // Save fracDelta for later use to initialize the problem better
-            // @todo  creationGlobalRxnNumbers needs to be calculated here and stored.
-            Vphase->setCreationMoleNumbers(fracDelta_new, creationGlobalRxnNumbers);
+        double change = 0.0;
+        for (size_t k = 0; k < nsp; k++) {
+            if (!possible[k]) {
+                logX0[k] = -1000.0; // exp(logX0) is zero
+                continue;
+            }
+            size_t kspec = Vphase->spGlobalIndexVCS(k);
+            double value = -log(m_actCoeffSpecies_new[kspec]);
+            if (kspec >= m_numComponents) {
+                value -= m_deltaGRxn_Deficient[kspec - m_numComponents];
+            }
+            change = std::max(change, fabs(value - logX0[k]));
+            logX0[k] = value;
         }
-    } else {
-        throw CanteraError("VCS_SOLVE::vcs_phaseStabilityTest", "not done yet");
-    }
-    if (m_debug_print_lvl >= 2) {
-        plogf("  ------------------------------------------------------------"
-              "-------------------------------------------------------------\n");
-    } else if (m_debug_print_lvl == 1) {
-        if (funcPhaseStability > 0.0) {
-            plogf("  --- phase %d with func = %g is to be born\n", iph, funcPhaseStability);
-        } else {
-            plogf("  --- phase %d with func = %g stays dead\n", iph, funcPhaseStability);
+        if (n > 0 && change < 1e-8) {
+            break; // Activity coefficients are consistent with the composition
+        }
+        if (n > 1 && change > 0.9 * lastChange) {
+            damp *= 0.5;
+        }
+        lastChange = change;
+        logSum = minimizeLogSum(A, logX0, upper, lambda, Xnew);
+        for (size_t k = 0; k < nsp; k++) {
+            X[k] += (n == 0 ? 1.0 : damp) * (Xnew[k] - X[k]);
         }
     }
-    return funcPhaseStability;
+
+    if (X[0] < Vphase->minSolventFraction()) {
+        Vphase->setMoleFractionsState(0.0, stored, VCS_STATECALC_PHASESTABILITY);
+        return -1.0;
+    }
+
+    // Adjust the composition so that the formation reactions produce a positive amount
+    // of each component. Otherwise, roundoff errors could prevent creating a phase
+    // where the component is a trace species.
+    Eigen::VectorXd deficit = Eigen::VectorXd::Zero(absent.size());
+    Eigen::MatrixXd H = Eigen::MatrixXd::Zero(absent.size(), absent.size());
+    for (size_t k : formed) {
+        size_t irxn = Vphase->spGlobalIndexVCS(k) - m_numComponents;
+        m_deltaGRxn_Deficient[irxn] -= A.row(k).dot(lambda);
+        deficit += X[k] * (A.row(k) + 1e-12 * A.row(k).cwiseAbs()).transpose();
+        H += X[k] * A.row(k).transpose() * A.row(k);
+    }
+    for (size_t i = 0; i < absent.size(); i++) {
+        deficit[i] = std::max(deficit[i], 0.0);
+    }
+    if (deficit.any()) {
+        Eigen::VectorXd adjustment = H.ldlt().solve(deficit);
+        for (size_t k : formed) {
+            X[k] *= std::max(0.0, 1.0 - A.row(k).dot(adjustment));
+        }
+    }
+    Vphase->setCreationMoleNumbers(X, creationGlobalRxnNumbers);
+    double stability = exp(std::min(logSum, 50.0)) - 1.0;
+    if (m_debug_print_lvl >= 1) {
+        plogf("  --- phase %d with func = %g %s\n", iph, stability,
+              (stability > 0.0) ? "is to be born" : "stays dead");
+    }
+    return stability;
 }
 
 bool VCS_SOLVE::excludedByTemperature(size_t iph) const
@@ -1520,6 +1686,8 @@ void VCS_SOLVE::vcs_report(int iconv)
 
     plogf("\t\tTemperature  = %15.2g Kelvin\n", m_temperature);
     plogf("\t\tPressure     = %15.5g Pa \n", m_pressurePA);
+    plogf("\t\tMole Scale   = %15.5g kmol (applies to all extensive quantities)\n",
+          m_moleScale);
     plogf("\t\ttotal Volume = %15.5g m**3\n", totalVolume);
 
     // TABLE OF SPECIES IN DECREASING MOLE NUMBERS
@@ -2140,14 +2308,6 @@ int VCS_SOLVE::vcs_setMolesLinProg()
         plogf("   --- call setInitialMoles\n");
     }
 
-    int iter = 0;
-    bool abundancesOK = true;
-    vector<double> sm(m_nelem * m_nelem, 0.0);
-    vector<double> ss(m_nelem, 0.0);
-    vector<double> sa(m_nelem, 0.0);
-    vector<double> wx(m_nelem, 0.0);
-    vector<double> aw(m_nsp, 0.0);
-
     for (size_t ik = 0; ik < m_nsp; ik++) {
         if (m_speciesUnknownType[ik] != VCS_SPECIES_INTERFACIALVOLTAGE) {
             m_molNumSpecies_old[ik] = max(0.0, m_molNumSpecies_old[ik]);
@@ -2158,103 +2318,121 @@ int VCS_SOLVE::vcs_setMolesLinProg()
         printProgress(m_speciesName, m_molNumSpecies_old, m_SSfeSpecies);
     }
 
-    bool redo = true;
-    while (redo) {
-        if (!vcs_elabcheck(0)) {
-            if (m_debug_print_lvl >= 2) {
-                plogf(" --- seMolesLinProg  Mole numbers failing element abundances\n");
-                plogf(" --- seMolesLinProg  Call vcs_elcorr to attempt fix\n");
-            }
-            int retn = vcs_elcorr(sm, wx);
-            abundancesOK = (retn < 2);
-        } else {
-            abundancesOK = true;
-        }
-
-        // Now find the optimized basis that spans the stoichiometric
-        // coefficient matrix, based on the current composition,
-        // m_molNumSpecies_old[] We also calculate sc[][], the reaction matrix.
-        vcs_basopt(false, test);
-
+    bool abundancesOK = true;
+    vcs_elab();
+    if (!vcs_elabcheck(0)) {
         if (m_debug_print_lvl >= 2) {
-            plogf("iteration %d\n", iter);
+            plogf(" --- seMolesLinProg  Mole numbers failing element abundances\n");
+            plogf(" --- seMolesLinProg  Call vcs_elcorr to attempt fix\n");
         }
-        redo = false;
-        iter++;
-        if (iter > 15) {
+        vector<double> sm(m_nelem * m_nelem, 0.0);
+        vector<double> wx(m_nelem, 0.0);
+        abundancesOK = (vcs_elcorr(sm, wx) < 2);
+    }
+
+    // Now find the optimized basis that spans the stoichiometric
+    // coefficient matrix, based on the current composition,
+    // m_molNumSpecies_old[] We also calculate sc[][], the reaction matrix.
+    vcs_basopt(false, test);
+
+    // Starting from this basis, use the simplex method. 'sc' contains the changes in
+    // the basis species for the formation of the other species.
+    vector<size_t> basis(m_numComponents);
+    std::iota(basis.begin(), basis.end(), 0);
+    vector<size_t> nonBasis(m_numRxnTot);
+    std::iota(nonBasis.begin(), nonBasis.end(), m_numComponents);
+    Eigen::MatrixXd sc(m_numComponents, m_numRxnTot);
+    double maxG = 1.0;
+    for (size_t irxn = 0; irxn < m_numRxnTot; irxn++) {
+        for (size_t j = 0; j < m_numComponents; j++) {
+            sc(j, irxn) = m_stoichCoeffRxnMatrix(j, irxn);
+        }
+    }
+    for (size_t k = 0; k < m_nsp; k++) {
+        maxG = std::max(maxG, fabs(m_SSfeSpecies[k]));
+    }
+
+    bool converged = false;
+    for (size_t iter = 0; iter < 100 * m_nsp && !converged; iter++) {
+        // Find a species where a change lowers the Gibbs energy. Selecting the species
+        // with the lowest index (Bland's rule) prevents cycling.
+        size_t in = npos;
+        double direction = 0.0;
+        for (size_t irxn = 0; irxn < m_numRxnTot; irxn++) {
+            size_t k = nonBasis[irxn];
+            if (m_speciesUnknownType[k] == VCS_SPECIES_TYPE_INTERFACIALVOLTAGE
+                || (in != npos && k > nonBasis[in])) {
+                continue;
+            }
+            double deltaG = m_SSfeSpecies[k];
+            for (size_t j = 0; j < m_numComponents; j++) {
+                deltaG += sc(j, irxn) * m_SSfeSpecies[basis[j]];
+            }
+            if (deltaG < -1e-10 * maxG) {
+                in = irxn;
+                direction = 1.0;
+            } else if (m_molNumSpecies_old[k] > 0.0) {
+                in = irxn;
+                direction = -1.0;
+            }
+        }
+        if (in == npos) {
+            converged = true;
             break;
         }
 
-        // loop over all reactions
-        for (size_t irxn = 0; irxn < m_numRxnTot; irxn++) {
-            // dg_rt is the Delta_G / RT value for the reaction
-            size_t ik = m_numComponents + irxn;
-            double dg_rt = m_SSfeSpecies[ik];
-            double dxi_min = 1.0e10;
-            auto sc_irxn = m_stoichCoeffRxnMatrix.col(irxn);
-            for (size_t jcomp = 0; jcomp < m_nelem; jcomp++) {
-                dg_rt += m_SSfeSpecies[jcomp] * sc_irxn[jcomp];
+        // Change this species until the first species reaches zero moles
+        double extent = BigNumber;
+        if (direction < 0.0) {
+            extent = m_molNumSpecies_old[nonBasis[in]];
+        }
+        size_t out = npos;
+        for (size_t j = 0; j < m_numComponents; j++) {
+            double rate = -direction * sc(j, in);
+            int type = m_speciesUnknownType[basis[j]];
+            if (rate < 1e-10 || type == VCS_SPECIES_TYPE_INTERFACIALVOLTAGE) {
+                continue;
             }
-            // fwd or rev direction.
-            //  idir > 0 implies increasing the current species
-            //  idir < 0 implies decreasing the current species
-            int idir = (dg_rt < 0.0 ? 1 : -1);
-            if (idir < 0) {
-                dxi_min = m_molNumSpecies_old[ik];
-            }
-
-            for (size_t jcomp = 0; jcomp < m_numComponents; jcomp++) {
-                double nu = sc_irxn[jcomp];
-                // set max change in progress variable by
-                // non-negativity requirement
-                if (nu*idir < 0) {
-                    double delta_xi = fabs(m_molNumSpecies_old[jcomp]/nu);
-                    // if a component has nearly zero moles, redo
-                    // with a new set of components
-                    if (!redo && delta_xi < 1.0e-10 && (m_molNumSpecies_old[ik] >= 1.0E-10)) {
-                        if (m_debug_print_lvl >= 2) {
-                            plogf("   --- Component too small: %s\n", m_speciesName[jcomp]);
-                        }
-                        redo = true;
-                    }
-                    dxi_min = std::min(dxi_min, delta_xi);
-                }
-            }
-
-            // step the composition by dxi_min, check against zero, since
-            // we are zeroing components and species on every step.
-            // Redo the iteration, if a component went from positive to zero on this step.
-            double dsLocal = idir*dxi_min;
-            m_molNumSpecies_old[ik] += dsLocal;
-            m_molNumSpecies_old[ik] = max(0.0, m_molNumSpecies_old[ik]);
-            for (size_t jcomp = 0; jcomp < m_numComponents; jcomp++) {
-                bool full = false;
-                if (m_molNumSpecies_old[jcomp] > 1.0E-15) {
-                    full = true;
-                }
-                m_molNumSpecies_old[jcomp] += sc_irxn[jcomp] * dsLocal;
-                m_molNumSpecies_old[jcomp] = max(0.0, m_molNumSpecies_old[jcomp]);
-                if (full && m_molNumSpecies_old[jcomp] < 1.0E-60) {
-                    redo = true;
-                }
+            double limit = m_molNumSpecies_old[basis[j]] / rate;
+            if (limit < extent
+                || (limit == extent && out != npos && basis[j] < basis[out])) {
+                extent = limit;
+                out = j;
             }
         }
-
-        if (m_debug_print_lvl >= 2) {
-            printProgress(m_speciesName, m_molNumSpecies_old, m_SSfeSpecies);
+        if (extent == BigNumber) {
+            break; // No limit
         }
+        for (size_t j = 0; j < m_numComponents; j++) {
+            double& moles = m_molNumSpecies_old[basis[j]];
+            moles = std::max(0.0, moles + direction * extent * sc(j, in));
+        }
+        m_molNumSpecies_old[nonBasis[in]] += direction * extent;
+        if (out == npos) {
+            m_molNumSpecies_old[nonBasis[in]] = 0.0;
+            continue;
+        }
+
+        // Exchange this species with the one that is now zero
+        m_molNumSpecies_old[basis[out]] = 0.0;
+        std::swap(basis[out], nonBasis[in]);
+        double pivot = sc(out, in);
+        Eigen::RowVectorXd row = sc.row(out) / pivot;
+        Eigen::VectorXd col = sc.col(in);
+        sc -= col * row;
+        sc.row(out) = -row;
+        sc.col(in) = col / pivot;
+        sc(out, in) = 1.0 / pivot;
     }
 
-    if (m_debug_print_lvl == 1) {
+    if (m_debug_print_lvl >= 1) {
         printProgress(m_speciesName, m_molNumSpecies_old, m_SSfeSpecies);
         plogf("   --- setInitialMoles end\n");
     }
     if (!abundancesOK) {
         return -1;
-    } else if (iter > 15) {
-        return 1;
     }
-    return 0;
+    return converged ? 0 : 1;
 }
 
 double VCS_SOLVE::vcs_Total_Gibbs(span<const double> molesSp,
@@ -2413,14 +2591,14 @@ void VCS_SOLVE::vcs_inest()
         writelogendl();
     }
 
-    // Make sure all species have positive definite mole numbers Set voltages to
-    // zero for now, until we figure out what to do
+    // Make sure all species have positive definite mole numbers, except for those that
+    // can not be formed. Set voltages to zero for now, until we figure out what to do
     m_deltaMolNumSpecies.assign(m_deltaMolNumSpecies.size(), 0.0);
     for (size_t kspec = 0; kspec < m_nsp; ++kspec) {
         if (m_speciesUnknownType[kspec] != VCS_SPECIES_TYPE_INTERFACIALVOLTAGE) {
             if (m_molNumSpecies_old[kspec] <= 0.0) {
                 // HKM Should eventually include logic here for non SS phases
-                if (!m_SSPhase[kspec]) {
+                if (!m_SSPhase[kspec] && !hasAbsentElement(kspec)) {
                     m_molNumSpecies_old[kspec] = 1.0e-30;
                 }
             }
@@ -2460,7 +2638,7 @@ void VCS_SOLVE::vcs_inest()
 
     for (size_t kspec = 0; kspec < m_numComponents; ++kspec) {
         if (m_speciesUnknownType[kspec] == VCS_SPECIES_TYPE_MOLNUM) {
-            if (! m_SSPhase[kspec]) {
+            if (!m_SSPhase[kspec] && m_molNumSpecies_new[kspec] > 0.0) {
                 size_t iph = m_phaseID[kspec];
                 m_feSpecies_new[kspec] += log(m_molNumSpecies_new[kspec] / m_tPhaseMoles_old[iph]);
             }
@@ -2497,7 +2675,7 @@ void VCS_SOLVE::vcs_inest()
         // For single species phases, we will not estimate the mole numbers. If
         // the phase exists, it stays. If it doesn't exist in the estimate, it
         // doesn't come into existence here.
-        if (! m_SSPhase[kspec]) {
+        if (!m_SSPhase[kspec] && !hasAbsentElement(kspec)) {
             size_t iph = m_phaseID[kspec];
             if (m_deltaGRxn_new[irxn] > xtphMax[iph]) {
                 m_deltaGRxn_new[irxn] = 0.8 * xtphMax[iph];

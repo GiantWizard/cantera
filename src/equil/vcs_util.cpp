@@ -16,18 +16,6 @@
 namespace Cantera
 {
 
-double vcs_l2norm(span<const double> vec)
-{
-    if (vec.empty()) {
-        return 0.0;
-    }
-    double sum = 0.0;
-    for (const auto& val : vec) {
-        sum += val * val;
-    }
-    return std::sqrt(sum / vec.size());
-}
-
 const char* vcs_speciesType_string(int speciesStatus, int length)
 {
     switch (speciesStatus) {

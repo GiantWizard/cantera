@@ -775,6 +775,335 @@ def test_excluded_species_extra_element(solver, include_h2o):
     assert mix.phase_moles() == approx(phase_moles_ref, rel=1e-6)
 
 
+def create_nasa_phases(gas, condensed):
+    """
+    Create phases using species from the NASA databases: one ideal gas (unless ``gas``
+    is empty), and a phase for each item in ``condensed``. Each item is either the name
+    of a species that forms a separate phase, or a list of species that form an ideal
+    solution.
+    """
+    gas_species = {S.name: S for S in ct.Species.list_from_file("nasa_gas.yaml")}
+    condensed_species = {}
+    for S in ct.Species.list_from_file("nasa_condensed.yaml"):
+        data = S.input_data
+        data["equation-of-state"] = {"model": "constant-volume", "molar-volume": 1e-5}
+        condensed_species[S.name] = ct.Species.from_dict(data)
+    phases = []
+    if gas:
+        phases.append(ct.Solution(thermo="ideal-gas",
+                                  species=[gas_species[k] for k in gas]))
+    for item in condensed:
+        if isinstance(item, str):
+            phases.append(ct.Solution(thermo="fixed-stoichiometry",
+                                      species=[condensed_species[item]]))
+        else:
+            phases.append(ct.Solution(thermo="ideal-condensed",
+                                      species=[condensed_species[k] for k in item]))
+    return phases
+
+
+def find_nasa_species(elements):
+    """
+    Get the names of all neutral gas phase species and all condensed species in the NASA
+    databases that consist of the specified elements.
+    """
+    return [[S.name for S in ct.Species.list_from_file(f"nasa_{kind}.yaml")
+             if set(S.composition) <= set(elements)]
+            for kind in ("gas", "condensed")]
+
+
+class TestPhaseFormation:
+    """
+    Formation and removal of phases that are not present in the initial composition or
+    in the equilibrium state, using the 'vcs' solver.
+    """
+    def equilibrate(self, phases, T, P, moles):
+        """ Solve at constant T and P, and compare with the 'gibbs' solver """
+        result = []
+        for solver in ("gibbs", "vcs"):
+            mix = ct.Mixture(phases)
+            mix.T = T
+            mix.P = P
+            mix.species_moles = moles
+            mix.equilibrate("TP", solver=solver)
+            result.append(mix.species_moles)
+        assert result[1] == approx(result[0], abs=1e-6 * sum(result[0]))
+        return mix
+
+    @pytest.mark.parametrize("temperatures", [
+        (260, 300, 400, 600), (600, 400, 300, 260), (260, 600, 260)])
+    def test_temperature_sweep(self, temperatures):
+        # Reuse the result for each temperature as the initial state for the next one
+        gas = ct.Solution("h2o2.yaml", transport_model=None)
+        ice = ct.Solution("water.yaml", "ice")
+        liquid = ct.Solution("water.yaml", "liquid_water")
+        mix = ct.Mixture([(gas, 0.0), (liquid, 0.0), (ice, 1.0)])
+        mix.P = ct.one_atm
+        for T in temperatures:
+            mix.T = T
+            mix.equilibrate("TP", solver="vcs")
+            expected = [float(T > 373), float(273 < T < 373), float(T < 273)]
+            assert mix.phase_moles() == approx(expected, abs=1e-6), f"T = {T}"
+
+    def test_absent_elements(self):
+        # The gas phase contains species with elements that are not part of the mixture
+        gas = ct.Solution("gri30.yaml", transport_model=None)
+        liquid = ct.Solution("water.yaml", "liquid_water")
+        gas.TPX = 300, ct.one_atm, "H2O:1.0"
+        mix = ct.Mixture([(gas, 1.0), (liquid, 1.0)])
+        mix.T = 300
+        mix.P = ct.one_atm
+        H0 = gas.enthalpy_mole + liquid.enthalpy_mole
+        mix.equilibrate("HP", solver="vcs")
+        assert mix.T == approx(373.15, abs=0.1)
+        H = (mix.phase_moles(0) * gas.enthalpy_mole
+             + mix.phase_moles(1) * liquid.enthalpy_mole)
+        assert H == approx(H0, rel=1e-8)
+
+    @pytest.mark.parametrize("T", [900, 1500, 1700, 1900, 2200])
+    def test_reacting_vapor(self, T):
+        # Vapor that contains several species and condenses at the lower temperatures
+        phases = create_nasa_phases(
+            ["Na", "CL", "NaCL", "CL2", "Na2CL2"], ["NaCL(s)", "NaCL(L)"])
+        for moles in ("NaCL:9.5, Na2CL2:3.3", "NaCL(s):5.0", "NaCL(L):5.0"):
+            self.equilibrate(phases, T, 1e5, moles)
+
+    def test_removal_during_first_step(self):
+        # The liquid is removed before any of the other species have reacted
+        gas = ct.Solution("gri30.yaml", transport_model=None)
+        liquid = ct.Solution("water.yaml", "liquid_water")
+        mix = self.equilibrate([gas, liquid], 629.4, 1.4e5,
+                               "OH:3.21, O:6.18, CH4:0.26, H2O(L):0.39")
+        assert mix.species_moles[mix.species_index(0, "CO2")] == approx(0.26, rel=1e-3)
+
+    def test_dissociation(self):
+        # Species that are only present in small amounts when the gas phase is formed
+        gas = ct.Solution("h2o2.yaml", transport_model=None)
+        liquid = ct.Solution("water.yaml", "liquid_water")
+        mix = self.equilibrate([gas, liquid], 1800, 1e4, "H2O(L):1.0")
+        for name in ("H2", "O2", "OH", "H"):
+            assert mix.species_moles[mix.species_index(0, name)] > 1e-5
+
+    @pytest.mark.parametrize("gas, condensed, T, P, moles, estimate_equil, stable", [
+        # Small negative values due to roundoff
+        ("Na Na2 S S2 S8 Zn",
+         [["S(cr2)", "Na2S(L)", "Na(cr)", "Na2S(1)", "Na2S(2)"], ["Zn(L)", "S(L)"],
+          "S(cr1)", "Zn(cr)", "Na(L)"],
+         398.3, 1e5, "S:0.2196, Zn:0.001396", 1, [2]),
+        ("C3 C5 FO2 CF3 C2 F2O COF COF2 C2O F O2 C3O2", ["C(gr)"],
+         263.3, 1e5, "CF3:0.09677, O2:0.02", 1, [0]),
+        # Species that can not be formed because a component is not present
+        ("CL CL2 Mg MgCL MgCL2 Mg2", [["MgCL2(s)", "Mg(L)", "Mg(cr)", "MgCL2(L)"]],
+         1035.64, 8230, "MgCL2:0.00251", -1, [1]),
+        ("O2 Ca CaO CO2 CO O N2", ["CaO(s)", "CaO(L)", "CaCO3(caL)", "C(gr)"],
+         1582.11, 83110, "CaO:2.0700277, CaO(s):2.1974464", 0, [1]),
+        ("Ca CaCL CaCL2 Ca2 CL CL2 Pb PbCL PbCL2 PbCL4 Pb2",
+         ["Ca(a)", "Ca(b)", "Ca(L)", "CaCL2(s)", "CaCL2(L)", "Pb(cr)", "Pb(L)",
+          "PbCL2(s)", "PbCL2(L)"],
+         1988, 1e5, "CaCL2(L):0.1729, Pb(cr):0.003606, Pb(L):0.3169", -1, [0, 5]),
+        ("C CS CS2 C2 C3 C4 C5 Fe S S2 S8",
+         ["FeS(a)", "FeS2(s)", "Fe(L)", "S(cr1)", "FeS(b)", "Fe(c)", "S(L)", "Fe(d)",
+          "FeS(L)", "S(cr2)", "Fe(a)", "FeS(c)"],
+         980.8, 1327, "FeS(b):8.163", -1, [12]),
+        # None of the species in a solution phase can be formed
+        ("S2CL CL2 SCL2 S2CL2 Li S2 Li2 S SCL Li3CL3 S8 CL",
+         [["S(cr1)", "Li(L)", "S(cr2)"], ["SCL2(L)", "S(L)"], "LiCL(L)", "LiCL(s)",
+          "S2CL2(L)", "Li(cr)"],
+         803, 33210, "LiCL(L):6.573", 0, [4]),
+        # Estimated composition of the gas changes by orders of magnitude
+        ("O O2 O3 Si SiO SiO2 Si2 Si3",
+         ["Si(cr)", "Si(L)", "SiO2(Lqz)", "SiO2(hqz)", "SiO2(L)"],
+         2052, 8.12e5, "SiO2(hqz):9.812", -1, [5]),
+        # FeS2 is less stable than phases with data that start at lower temperatures
+        ("Fe Li Li2 S S2 S8",
+         ["Fe(L)", "S(cr2)", "Fe(c)", "FeS2(s)", "Li(cr)", "Li(L)", "FeS(L)", "FeS(b)",
+          "S(cr1)", "Fe(a)", "S(L)", "FeS(a)"],
+         845.6, 17810, "Fe:0.001083, Li:3.874, Li2:0.05011, Fe(L):0.01155, "
+                       "FeS2(s):1.645", -1, [4, 6, 7]),
+    ])
+    def test_initial_states(self, gas, condensed, T, P, moles, estimate_equil,
+                            stable):
+        mix = ct.Mixture(create_nasa_phases(gas.split(), condensed))
+        mix.T = T
+        mix.P = P
+        mix.species_moles = moles
+        mix.equilibrate("TP", solver="vcs", estimate_equil=estimate_equil)
+        assert_at_equilibrium(mix)
+        moles = mix.phase_moles()
+        assert stable == [i for i, n in enumerate(moles) if n > 1e-9 * sum(moles)]
+
+    @pytest.mark.parametrize("gas, condensed, T, P, moles, stable", [
+        # Decomposition into products that all have to be formed at the same time
+        ("C3H6O H2 H2O", ["C8H18(L),n-octa", "H2O(s)", "C(gr)"], 900, 101325,
+         "C3H6O:1", [0, 3]),
+        ("B2O H2", ["B2O3(L)", "B3O3H3(cr)", "B(L)", "B(b)"], 1000, 101325,
+         "B3O3H3(cr):1", [0, 1, 4]),
+        ("", ["Fe(a)", "FeS2(s)", "S(cr2)", "FeS(b)"], 813.6, 101325,
+         "FeS(b):1", [0, 1]),
+        ("O2 FeO S8", ["FeS(c)", "Fe(c)", "Fe2O3(s)", "FeS2(s)", "Fe2S3O12(s)",
+                       "S(cr2)", "FeSO4(s)"], 1000, 101325,
+         "Fe2O3(s):0.1024, S(cr2):0.1, O2:0.23, FeO:0.1, S8:0.09", [0, 4, 7]),
+        # Condensation of the entire gas phase
+        ("CL2 CL NaCL Na2CL2 Na", ["NaCL(s)"], 600, 8e5, "NaCL:1, Na2CL2:0.8", [1]),
+    ])
+    def test_simultaneous_formation(self, gas, condensed, T, P, moles, stable):
+        mix = ct.Mixture(create_nasa_phases(gas.split(), condensed))
+        mix.T = T
+        mix.P = P
+        mix.species_moles = moles
+        mix.equilibrate("TP", solver="vcs")
+        assert_at_equilibrium(mix)
+        moles = mix.phase_moles()
+        assert stable == [i for i, n in enumerate(moles) if n > 1e-9 * sum(moles)]
+
+    @pytest.mark.parametrize("elements, initial, T, P, X", [
+        (["Mg", "O"], "MgO(s)", 3600, 101325, "MgO:1"),
+        (["Be", "O"], "BeO(a)", 4400, 101325, "BeO:1"),
+        (["N", "H", "Cl"], "NH4CL(a)", 700, 3e6, "NH3:1, HCL:1"),
+    ])
+    def test_complete_evaporation(self, elements, initial, T, P, X):
+        # Compounds that mostly dissociate. Without any condensed phases, the solution
+        # has to be the same as for the gas phase alone.
+        gas, condensed = find_nasa_species(elements)
+        phases = create_nasa_phases(gas, condensed)
+        mix = ct.Mixture(phases)
+        mix.T = T
+        mix.P = P
+        mix.species_moles = f"{initial}:1"
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.phase_moles()[1:] == approx([0.0] * len(condensed), abs=1e-12)
+
+        reference, = create_nasa_phases(gas, [])
+        reference.TPX = T, P, X
+        reference.equilibrate("TP", solver="element_potential", rtol=1e-12)
+        assert phases[0].X == approx(reference.X, abs=1e-8)
+
+    @pytest.mark.parametrize("T", [1300, 1360, 2000])
+    def test_melting_into_solution(self, T):
+        # Only one of the species in the melt can be formed
+        phases = create_nasa_phases(
+            ["Cu", "Ni"], [["Cu(L)", "Ni(L)"], "Cu(cr)", "Ni(cr)"])
+        mix = ct.Mixture(phases)
+        mix.T = T
+        mix.P = 1e5
+        mix.species_moles = "Cu(cr):1.0"
+        mix.equilibrate("TP", solver="vcs")
+        liquid, solid = mix.phase_moles()[1:3]
+        if T < 1358:
+            assert solid == approx(1.0)
+        else:
+            assert liquid == approx(1.0, rel=1e-3)
+
+    @pytest.mark.parametrize("gas, solution, solid, T", [
+        (["O2", "O"], ["FeO(s)", "Fe(L)"], "Fe(a)", 1000),
+        (["O2", "O"], ["B2O3(L)", "B(L)"], "B(b)", 1400)])
+    def test_solution_with_absent_element(self, gas, solution, solid, T):
+        # The solution phase would be stable if there was any oxygen
+        mix = ct.Mixture(create_nasa_phases(gas, [solution, solid]))
+        mix.T = T
+        mix.P = 1e5
+        mix.species_moles = f"{solid}:1.0"
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.phase_moles() == approx([0.0, 0.0, 1.0])
+
+    @pytest.mark.parametrize("scale", [1e-10, 1e-7, 1.0, 1e7])
+    def test_mole_scale(self, scale):
+        # Only the iron sulfide can satisfy the element abundances
+        mix = ct.Mixture(create_nasa_phases(
+            ["S2", "O2", "SO2"], ["FeSO4(s)", "FeS2(s)"]))
+        mix.T = 1500
+        mix.P = ct.one_atm
+        mix.species_moles = f"FeS2(s):{scale}"
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.phase_moles() == approx([0.0, 0.0, scale], abs=1e-10 * scale)
+
+    def test_max_steps(self):
+        gas, solid, liquid = create_nasa_phases(
+            ["Electron", "O", "O+", "O-", "O2", "O2+", "O2-", "O3"],
+            ["Hg(cr)", "Hg(L)"])
+        mix = ct.Mixture([solid, liquid, gas])
+        mix.T = 272.73320901372387
+        mix.P = ct.one_atm
+        mix.species_moles = "O3:0.9, Hg(L):0.7"
+        with pytest.raises(ct.CanteraError):
+            mix.equilibrate("TP", solver="vcs", max_steps=5)
+        mix.equilibrate("TP", solver="vcs", max_steps=1000)
+        assert mix.phase_moles() == approx([0.0, 0.7, 1.35])
+
+    @pytest.mark.parametrize("x_KCl, T", [(0.3, 1065), (0.6, 1056)])
+    def test_solidus_liquidus(self, x_KCl, T):
+        # Two ideal solutions with the same species, which coexist in a temperature
+        # range of a few K. The compositions are known analytically.
+        species = ["NaCL", "KCL"]
+        liquid, solid = create_nasa_phases(
+            [], [[f"{k}(L)" for k in species], [f"{k}(s)" for k in species]])
+        liquid.TP = solid.TP = T, ct.one_atm
+        mu_liquid = liquid.standard_gibbs_RT
+        mu_solid = solid.standard_gibbs_RT
+        K = np.exp(mu_solid - mu_liquid)  # ratio of mole fractions, liquid to solid
+        x_solid = (1 - K[0]) / (K[1] - K[0])
+        fraction = (x_KCl - x_solid) / (K[1] * x_solid - x_solid)
+        assert 0 < fraction < 1
+
+        mix = ct.Mixture([(liquid, 0.0), (solid, 1.0)])
+        mix.T = T
+        mix.P = ct.one_atm
+        mix.species_moles = [0.0, 0.0, 1 - x_KCl, x_KCl]
+        mix.equilibrate("TP", solver="vcs", max_steps=1000)
+        assert mix.phase_moles() == approx([fraction, 1 - fraction], abs=1e-5)
+        assert solid.X[1] == approx(x_solid, abs=1e-5)
+
+    def test_components_with_absent_element(self):
+        # The gas phase has components for both elements, but there is no sodium
+        phases = create_nasa_phases(
+            ["Na", "Na2", "Ti"], [["Ti(a)", "Ti(L)"], "Ti(b)", "Na(cr)"])
+        mix = ct.Mixture(phases)
+        mix.T = 3100
+        mix.P = 1e5
+        mix.species_moles = "Ti(a):1.0"
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.element_moles("Ti") == approx(1.0)
+        assert mix.element_moles("Na") == 0.0
+        assert_at_equilibrium(mix)
+
+
+    @pytest.mark.parametrize("estimate", [-1, 0, 1])
+    def test_salt_and_silicon(self, estimate):
+        # All of the ammonium chloride decomposes
+        gas = ["CL", "CL2", "H", "HCL", "H2", "NH3", "N2", "SiCL4", "SiHCL3",
+               "SiH2CL2", "SiH3CL", "SiH4"]
+        condensed = ["NH4CL(a)", "NH4CL(b)", "Si(cr)", "Si(L)", "Si3N4(a)"]
+        mix = ct.Mixture(create_nasa_phases(gas, condensed))
+        mix.T = 600
+        mix.P = 1e5
+        mix.species_moles = "N2:1, SiH2CL2:1e-3, NH4CL(a):1e-3, Si(cr):1e-3"
+        elements = [mix.element_moles(m) for m in range(mix.n_elements)]
+        mix.equilibrate("TP", solver="vcs", estimate_equil=estimate)
+        assert [mix.element_moles(m) for m in range(mix.n_elements)] \
+            == approx(elements, rel=1e-9)
+        assert mix.phase_moles()[1:5] == approx([0, 0, 0, 0], abs=1e-12)
+        assert mix.phase_moles(5) == approx(6.357e-4, rel=1e-3)
+        assert_at_equilibrium(mix)
+
+    @pytest.mark.parametrize("estimate", [-1, 0, 1])
+    @pytest.mark.parametrize("elements, T, moles", [
+        ({"Si", "N", "H", "Cl"}, 500, "NH4CL(b):1"),
+        ({"Al", "Cl", "N", "O"}, 800, "N2:1, AL2CL6:1e-3, ALCL3(L):1e-2"),
+    ])
+    def test_absent_element(self, elements, T, moles, estimate):
+        # The solid or liquid evaporates completely. Species with an element that is not
+        # part of the mixture (Si or O) have no effect on the solution.
+        mix = ct.Mixture(create_nasa_phases(*find_nasa_species(elements)))
+        mix.T = T
+        mix.P = 1e4
+        mix.species_moles = moles
+        mix.equilibrate("TP", solver="vcs", estimate_equil=estimate)
+        assert max(mix.phase_moles()[1:]) < 1e-12
+        for k, name in enumerate(mix.species_names):
+            if "Si" in name or "O" in name:
+                assert mix.species_moles[k] < 1e-20
+
+
 class TestTemperatureLimits:
     """
     Equilibrium of mixtures at temperatures where the thermo data for some condensed
@@ -849,13 +1178,9 @@ class TestTemperatureLimits:
     @pytest.mark.parametrize("T0", [298.15, 300])
     def test_room_temperature(self, T0):
         # The data for MgO start at 300 K
-        gas_species = {S.name: S for S in ct.Species.list_from_file("nasa_gas.yaml")}
-        gas = ct.Solution(thermo="ideal-gas", species=[
-            gas_species[name] for name in ("O2", "N2", "O", "N", "NO", "Mg", "MgO")])
-        condensed = {
-            S.name: S for S in ct.Species.list_from_file("nasa_condensed.yaml")}
-        solids = [ct.Solution(thermo="fixed-stoichiometry", species=[condensed[name]])
-                  for name in ("Mg(cr)", "Mg(L)", "MgO(s)", "MgO(L)")]
+        gas, *solids = create_nasa_phases(
+            ["O2", "N2", "O", "N", "NO", "Mg", "MgO"],
+            ["Mg(cr)", "Mg(L)", "MgO(s)", "MgO(L)"])
         gas.TPX = T0, 1e5, "O2:0.21, N2:0.79"
         mix = ct.Mixture([(gas, 1.0)] + list(zip(solids, [0.1, 0.0, 0.0, 0.0])))
         mix.T = T0
@@ -868,6 +1193,25 @@ class TestTemperatureLimits:
         mix.equilibrate("HP")
         assert 1900 < mix.T < 2100
         assert mix.phase_moles(3) == approx(0.1, rel=1e-2)
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    def test_many_limits(self, solver):
+        # Temperature limits of phases that can not be formed do not affect the search
+        elements = {"H", "O", "N", "Ca", "Fe", "Mg", "Na", "K", "Si", "S", "Cl", "Al",
+                    "Ti", "P", "Pb", "Zn", "F", "V", "Cr", "Mo"}
+        condensed = [S.name for S in ct.Species.list_from_file("nasa_condensed.yaml")
+                     if set(S.composition) <= elements]
+        phases = create_nasa_phases(["H2", "O2", "N2", "H2O", "OH", "H", "O", "NO"],
+                                    condensed)
+        results = []
+        for included in (phases, [phases[0]]):
+            mix = ct.Mixture(included)
+            mix.T = 300
+            mix.P = 1e5
+            mix.species_moles = "H2:1, O2:0.5, N2:1.88"
+            mix.equilibrate("HP", solver=solver)
+            results.append(mix.T)
+        assert results[0] == approx(results[1], rel=1e-7)
 
     def test_electrode(self):
         # The electric potential of this phase is unknown, so it is not excluded
@@ -899,6 +1243,16 @@ class TestTemperatureLimits:
         mix.species_moles = "H2O:1.0"
         mix.equilibrate("TP", solver="vcs")
         assert mix.phase_moles(1) == 0.0
+
+    def test_low_temperature(self):
+        # The liquid and the high temperature solid have valid data only above 1156 K
+        mix = ct.Mixture(create_nasa_phases(
+            ["H", "H2", "Ti"], ["Ti(a)", "Ti(b)", "Ti(L)"]))
+        mix.T = 255.68
+        mix.P = 1e5
+        mix.species_moles = "H2:0.003674, Ti:0.01439, Ti(a):1.579, Ti(L):2.422"
+        mix.equilibrate("TP", solver="vcs", estimate_equil=-1)
+        assert mix.phase_moles() == approx([0.003674, 4.01539, 0, 0], rel=1e-6)
 
     def test_gibbs_comparison(self):
         # The same condensed phases and composition should be found by both solvers
@@ -985,9 +1339,7 @@ class TestPhaseTransition:
     def test_metal_melting(self, solver, solid, liquid, T_melt):
         # The temperature where the Gibbs energies are equal differs slightly from the
         # limits of the data for each phase
-        species = {S.name: S for S in ct.Species.list_from_file("nasa_condensed.yaml")}
-        phases = [ct.Solution(thermo="fixed-stoichiometry", species=[species[name]])
-                  for name in (solid, liquid)]
+        phases = create_nasa_phases(["Ar"], [solid, liquid])[1:]
         mix = ct.Mixture([(phases[0], 1.0), (phases[1], 0.0)])
         mix.T = T_melt + 50
         mix.P = 1e5
@@ -1062,6 +1414,26 @@ class TestPhaseTransition:
         assert self.total(mix, name) == approx(target, rel=1e-8)
         assert 273.15 < mix.T < 320
         assert_at_equilibrium(mix)
+
+    @pytest.mark.parametrize("XY, prop", [("HP", "enthalpy_mole"),
+                                          ("SP", "entropy_mole")])
+    @pytest.mark.parametrize("x_KCl", [0.05, 0.3, 0.8])
+    def test_melting_solution(self, x_KCl, XY, prop):
+        # Cool a superheated solid solution so that it melts partially or completely
+        liquid, solid = create_nasa_phases(
+            [], [["NaCL(L)", "KCL(L)"], ["NaCL(s)", "KCL(s)"]])
+        for T in range(1080, 1480, 50):
+            mix = ct.Mixture([(liquid, 0.0), (solid, 1.0)])
+            mix.T = T
+            mix.P = ct.one_atm
+            mix.species_moles = [0.0, 0.0, 1 - x_KCl, x_KCl]
+            target = getattr(solid, prop)
+            mix.equilibrate(XY, solver="vcs")
+            n_liquid, n_solid = mix.phase_moles()
+            value = (n_liquid * getattr(liquid, prop) + n_solid * getattr(solid, prop))
+            assert value == approx(target, rel=1e-8)
+            if n_solid > 0:
+                assert_at_equilibrium(mix)
 
     def test_not_a_transition(self):
         # Without a liquid phase, the discontinuity that occurs at the upper temperature
@@ -1181,6 +1553,17 @@ def test_intermediate_discontinuity():
     assert gas.SV == approx((s0, v0), rel=1e-7)
 
 
+@pytest.mark.parametrize("XY", ["HP", "SP", "UV"])
+def test_failed_initial_estimate(XY):
+    gas = ct.Solution("KOH.yaml", "KOH_plasma")
+    T = []
+    for estimate_equil in (0, -1):
+        gas.TPX = 1900, 7627, "H2O+:0.2789, K+:0.6581, KO-:0.0146, OH:0.2362"
+        gas.equilibrate(XY, solver="vcs", estimate_equil=estimate_equil)
+        T.append(gas.T)
+    assert T[0] == approx(T[1], rel=1e-7)
+
+
 class TestElectrolytes:
     """Aqueous solutions on the molality scale in equilibrium with gas and solid NaCl"""
     def make_mixture(self, brine, X_gas, moles, T=298.15):
@@ -1224,6 +1607,127 @@ class TestElectrolytes:
             mix.equilibrate("TP", solver=solver)
             moles.append(mix.species_moles)
         assert moles[0] == approx(moles[1], rel=1e-4, abs=1e-7)
+
+    @pytest.mark.parametrize("infile, name, X_gas, n_salt, T", [
+        # Too little water to dissolve any salt
+        ("debye-huckel-all.yaml", "debye-huckel-beta_ij", "N2:1, H2O:0.003", 0.1, 290),
+        # No solvent
+        ("debye-huckel-all.yaml", "debye-huckel-beta_ij", "N2:1", 0.1, 340),
+        ("IdealMolalSolnPhaseExample.yaml", "NaCl_electrolyte", "N2:1, HCL:0.1", 0,
+         298.15),
+        ("thermo-models.yaml", "HMW-NaCl-HKFT", "N2:1, HCL:0.1", 0, 298.15),
+    ])
+    def test_no_brine(self, infile, name, X_gas, n_salt, T):
+        mix = self.make_mixture(ct.Solution(infile, name), X_gas, (1, 0, n_salt), T)
+        initial = mix.species_moles
+        mix.equilibrate("TP", solver="vcs")
+        assert mix.species_moles == approx(initial, abs=1e-12)
+
+    @pytest.mark.parametrize("n_salt, T", [(0, 300), (0, 355), (1, 450)])
+    @pytest.mark.parametrize("solver", ["vcs", "auto"])
+    def test_absent_brine(self, solver, n_salt, T):
+        # The state of the absent phase needs to remain valid after the solution
+        brine = ct.Solution("thermo-models.yaml", "HMW-NaCl-HKFT")
+        brine.X = {"H2O(L)": 1}
+        mix = self.make_mixture(brine, "N2:0.99, H2O:0.01", (1, 0, n_salt), T)
+        initial = mix.species_moles
+        for XY in ("TP", "HP", "SP"):
+            mix.equilibrate(XY, solver=solver)
+            assert mix.T == approx(T)
+            assert mix.species_moles == approx(initial, abs=1e-12)
+            assert np.isfinite(mix.chemical_potentials).all()
+
+    def test_no_liquid_water(self):
+        # Some of the temperatures used to solve for the entropy are outside the range
+        # where the density of liquid water can be calculated
+        gas = ct.Solution("h2o2.yaml")
+        gas.TPX = 500, ct.one_atm, "H2:2, O2:1, N2:3.76"
+        brine = ct.Solution("HMW_NaCl.yaml", "NaCl_electrolyte_complex_shomate")
+        brine.X = {"H2O(L)": 1}
+        mix = ct.Mixture([(gas, 1.0), (brine, 0.0)])
+        mix.T = 500
+        mix.P = ct.one_atm
+        mix.equilibrate("SP", solver="vcs")
+        gas.TPX = 500, ct.one_atm, "H2:2, O2:1, N2:3.76"
+        gas.equilibrate("SP")
+        assert mix.T == approx(gas.T, rel=1e-6)
+        assert mix.phase_moles(1) == approx(0.0, abs=1e-12)
+
+    @pytest.mark.parametrize("infile, name", [
+        ("HMW_NaCl.yaml", "NaCl_electrolyte_complex_shomate"),
+        ("IdealMolalSolnPhaseExample.yaml", "NaCl_electrolyte"),
+        ("thermo-models.yaml", "HMW-NaCl-HKFT"),
+    ])
+    @pytest.mark.parametrize("XY", ["HP", "SP"])
+    def test_condensing_steam(self, infile, name, XY):
+        # The latent heat is not included in the initial step for the temperature, which
+        # leads to a temperature where there is no solution for the brine. The actual
+        # solution is between the initial temperature and the range without a solution.
+        brine = ct.Solution(infile, name)
+        brine.X = {"H2O(L)": 1}
+        mix = self.make_mixture(brine, "H2O:0.635, N2:0.365", (1, 0, 0.1), 430)
+        mix.P = 1.61e6
+        mix.equilibrate(XY, solver="vcs")
+        # Above the boiling point of pure water at its partial pressure of ~10 bar
+        assert 453 < mix.T < 490
+        assert mix.phase_moles(1) > 0.01
+        mu = dict(zip(mix.species_names, mix.chemical_potentials))
+        assert mu["H2O"] == approx(mu["H2O(L)"], rel=1e-8)
+
+    def enthalpy(self, mix):
+        return sum(mix.phase(n).enthalpy_mole * mix.phase_moles(n)
+                   for n in range(mix.n_phases))
+
+    def make_wet_gas(self, model, X_gas, n_brine, T, P):
+        gas = ct.Solution("h2o2.yaml")
+        gas.TPX = T, P, X_gas
+        brine = ct.Solution("debye-huckel-all.yaml", model)
+        brine.X = {"H2O(L)": 0.9, "Na+": 0.05, "Cl-": 0.05}
+        mix = ct.Mixture([(gas, 1.0), (brine, n_brine)])
+        mix.T = T
+        mix.P = P
+        return mix
+
+    def test_retry(self):
+        # The initial estimate is not suitable for some of the temperatures
+        mix = self.make_wet_gas("debye-huckel-beta_ij-IAPWS",
+                                "H2:0.21, O2:0.17, N2:0.62", 0.3, 342.1, 5 * ct.one_atm)
+        enthalpy = self.enthalpy(mix)
+        mix.equilibrate("HP", solver="vcs")
+        assert self.enthalpy(mix) == approx(enthalpy, rel=1e-8)
+        mu = dict(zip(mix.species_names, mix.chemical_potentials))
+        assert mu["H2O"] == approx(mu["H2O(L)"], rel=1e-8)
+
+    def test_discontinuous_solution(self):
+        # The composition of the brine changes discontinuously with temperature, so a
+        # combination of the states on either side is not an equilibrium state
+        def make_mixture():
+            return self.make_wet_gas("debye-huckel-beta_ij", "H2:0.22, O2:0.78", 0.05,
+                                     320, ct.one_atm)
+
+        mix = make_mixture()
+        with pytest.raises(ct.CanteraError, match="is not in equilibrium"):
+            mix.equilibrate("HP", solver="vcs")
+
+        mix = make_mixture()
+        enthalpy = self.enthalpy(mix)
+        mix.equilibrate("HP", solver="auto")
+        assert self.enthalpy(mix) == approx(enthalpy, rel=1e-8)
+        mu = dict(zip(mix.species_names, mix.chemical_potentials))
+        assert mu["H2O"] == approx(mu["H2O(L)"], rel=1e-8)
+
+    def test_failed_step(self):
+        # There is no solution for some of the temperatures used to solve for the
+        # enthalpy. This should not affect the element abundances for the other steps.
+        brine = ct.Solution("debye-huckel-all.yaml", "debye-huckel-beta_ij")
+        brine.X = {"H2O(L)": 1, "Na+": 0.02, "Cl-": 0.02}
+        mix = self.make_mixture(brine, "N2:1, HCL:0.1", (50, 1, 0), 340)
+        initial = [mix.element_moles(m) for m in range(mix.n_elements)]
+        enthalpy = self.enthalpy(mix)
+        mix.equilibrate("HP", solver="vcs")
+        final = [mix.element_moles(m) for m in range(mix.n_elements)]
+        assert final == approx(initial, rel=1e-8)
+        assert self.enthalpy(mix) == approx(enthalpy, rel=1e-7)
 
 
 def test_volume_not_converged():

@@ -200,6 +200,10 @@ int VCS_SOLVE::solve_TP(int print_lvl, int printDetails, int maxit)
                 stage = RETURN_A;
                 continue;
             }
+            if (m_VCount->Its > 100 && m_VCount->Its % 10 == 0) {
+                // Improve slow convergence due to coupled reactions
+                vcs_coupledStep();
+            }
             solve_tp_inner(iti, it1, uptodate_minors, allMinorZeroedSpecies,
                            forceComponentCalc, stage, printDetails > 0, basisOptCount);
             lec = false;
@@ -240,8 +244,9 @@ int VCS_SOLVE::solve_TP(int print_lvl, int printDetails, int maxit)
             // CLEANUP AND RETURN BLOCK
             size_t npb = vcs_recheck_deleted();
 
-            // If we haven't found any species that needed adding we are done.
-            if (npb > 0) {
+            // If we haven't found any species that needed adding, or if we have run out
+            // of iterations, we are done.
+            if (npb > 0 && iconv != -1) {
                 // If we have found something to add, recalculate everything for
                 // minor species and go back to do a full iteration
                 vcs_setFlagsVolPhases(false, VCS_STATECALC_OLD);
@@ -256,7 +261,7 @@ int VCS_SOLVE::solve_TP(int print_lvl, int printDetails, int maxit)
             // Add back deleted species in non-zeroed phases. Estimate their
             // mole numbers.
             size_t npb = vcs_add_all_deleted();
-            if (npb > 0) {
+            if (npb > 0 && iconv != -1) {
                 iti = 0;
                 if (m_debug_print_lvl >= 1) {
                     plogf("  --- add_all_deleted(): some rxns not converged. RETURNING TO LOOP!\n");
@@ -272,6 +277,11 @@ int VCS_SOLVE::solve_TP(int print_lvl, int printDetails, int maxit)
     // the vcs object. This also update the Cantera objects with this
     // information.
     vcs_updateVP(VCS_STATECALC_OLD);
+
+    // Invalid mole numbers or activities can satisfy the convergence criteria
+    if (!std::isfinite(totalGibbs())) {
+        iconv = -1;
+    }
 
     // Evaluate the final mole fractions storing them in wt[]
     m_molNumSpecies_new.assign(m_molNumSpecies_new.size(), 0.0);
@@ -310,7 +320,7 @@ int VCS_SOLVE::solve_TP(int print_lvl, int printDetails, int maxit)
     // about likely reemergent states.
     m_mix->uploadMoleFractionsFromPhases();
     for (size_t ip = 0; ip < m_numPhases; ip++) {
-        m_mix->setPhaseMoles(ip, m_VolPhaseList[ip]->totalMoles());
+        m_mix->setPhaseMoles(ip, m_VolPhaseList[ip]->totalMoles() * m_moleScale);
     }
 
     if (print_lvl > 0 || printDetails > 0) {
@@ -418,11 +428,11 @@ void VCS_SOLVE::solve_tp_inner(size_t& iti, size_t& it1,
     if (iphasePop != npos) {
         int soldel = vcs_popPhaseRxnStepSizes(iphasePop);
         if (soldel == 3) {
-            iphasePop = npos;
             if (m_debug_print_lvl >= 2) {
                 plogf("   --- vcs_popPhaseRxnStepSizes() was called but stoich "
-                      "prevented phase %d popping\n");
+                      "prevented phase %d popping\n", iphasePop);
             }
+            iphasePop = npos;
         }
     }
 
@@ -860,6 +870,11 @@ void VCS_SOLVE::solve_tp_inner(size_t& iti, size_t& it1,
             m_molNumSpecies_new[kspec] = m_molNumSpecies_old[kspec] + m_deltaMolNumSpecies[kspec];
             if (m_molNumSpecies_new[kspec] < 0.0 && (m_speciesUnknownType[kspec]
                     != VCS_SPECIES_TYPE_INTERFACIALVOLTAGE)) {
+                if (m_molNumSpecies_new[kspec] > -1e-14 * m_totalMolNum) {
+                    // Roundoff error when the species is removed completely
+                    m_molNumSpecies_new[kspec] = 0.0;
+                    continue;
+                }
                 throw CanteraError("VCS_SOLVE::solve_tp_inner",
                     "vcs_solve_TP: ERROR on step change wt[{}:{}]: {} < 0.0",
                     kspec, m_speciesName[kspec], m_molNumSpecies_new[kspec]);
@@ -1688,14 +1703,15 @@ bool VCS_SOLVE::vcs_delete_multiphase(const size_t iph)
                             if (dxWant + m_molNumSpecies_old[kspec]  < 0.0) {
                                 dxPerm = -m_molNumSpecies_old[kspec];
                             }
-                            for (size_t jcomp = 0; kcomp < m_numComponents; ++kcomp) {
+                            for (size_t jcomp = 0; jcomp < m_numComponents; ++jcomp) {
                                 if (jcomp != kcomp) {
                                     if (m_phaseID[jcomp] == iph) {
                                         dxPerm = 0.0;
                                     } else {
                                         double dj = dxWant * m_stoichCoeffRxnMatrix(jcomp,irxn);
-                                        if (dj + m_molNumSpecies_old[kcomp]  < 0.0) {
-                                            dxPerm2 = -m_molNumSpecies_old[kcomp] / m_stoichCoeffRxnMatrix(jcomp,irxn);
+                                        if (dj + m_molNumSpecies_old[jcomp] < 0.0) {
+                                            dxPerm2 = -m_molNumSpecies_old[jcomp]
+                                                / m_stoichCoeffRxnMatrix(jcomp,irxn);
                                         }
                                         if (fabs(dxPerm2) < fabs(dxPerm)) {
                                             dxPerm = dxPerm2;
@@ -2875,8 +2891,8 @@ void VCS_SOLVE::check_tmoles() const
             }
         }
 
-        double denom = m_tPhaseMoles_old[i]+ m_tPhaseMoles_old_a + 1.0E-19;
-        if (!vcs_doubleEqual(m_tPhaseMoles_old[i]/denom, m_tPhaseMoles_old_a/denom)) {
+        // Allow for roundoff, which is relative to the total moles of the mixture
+        if (fabs(m_tPhaseMoles_old[i] - m_tPhaseMoles_old_a) > 1e-10 * m_totalMolNum) {
             plogf("check_tmoles: we have found a problem with phase  %d: %20.15g, %20.15g\n",
                   i, m_tPhaseMoles_old[i], m_tPhaseMoles_old_a);
         }

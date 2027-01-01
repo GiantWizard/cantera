@@ -8,6 +8,7 @@
 #include "cantera/equil/vcs_VolPhase.h"
 #include "cantera/equil/vcs_solve.h"
 
+#include "cantera/thermo/MolalityVPSSTP.h"
 #include "cantera/thermo/ThermoPhase.h"
 #include "cantera/base/stringUtils.h"
 
@@ -545,6 +546,12 @@ void vcs_VolPhase::setMolesCurrent(int stateCalc)
 {
     m_UpToDate = true;
     m_vcsStateStatus = stateCalc;
+}
+
+double vcs_VolPhase::minSolventFraction() const
+{
+    auto molalityPhase = dynamic_cast<const MolalityVPSSTP*>(TP_ptr);
+    return molalityPhase ? molalityPhase->moleFSolventMin() : 0.0;
 }
 
 bool vcs_VolPhase::isIdealSoln() const
