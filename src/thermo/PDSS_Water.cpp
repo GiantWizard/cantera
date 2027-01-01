@@ -145,26 +145,34 @@ void PDSS_Water::setPressure(double p)
     // In this routine we must be sure to only find the water branch of the
     // curve and not the gas branch
     double T = m_temp;
-    double dens = m_dens;
     int waterState = WATER_LIQUID;
     if (T > m_sub.Tcrit()) {
         waterState = WATER_SUPERCRIT;
     }
 
-    double dd = m_sub.density(T, p, waterState, dens);
+    double dd = m_sub.density(T, p, waterState, m_dens);
+    if (dd <= 0.0 || !isValidState()) {
+        // The previous density can be unsuitable as the initial guess, for example
+        // after a large change in temperature
+        dd = m_sub.density(T, p, waterState);
+    }
     if (dd <= 0.0) {
         throw CanteraError("PDSS_Water:setPressure",
             "Failed to set water SS state: T = {} K and p = {} Pa", T, p);
     }
-    m_dens = dd;
-    m_pres = p;
-
-    // We are only putting the phase check here because of speed considerations.
-    m_iState = m_sub.phaseState(true);
-    if (!m_allowGasPhase && m_iState != WATER_SUPERCRIT && m_iState != WATER_LIQUID && m_iState != WATER_UNSTABLELIQUID) {
+    if (!isValidState()) {
         throw CanteraError("PDSS_Water::setPressure",
                            "Water State isn't liquid or crit");
     }
+    m_dens = dd;
+    m_pres = p;
+}
+
+bool PDSS_Water::isValidState()
+{
+    m_iState = m_sub.phaseState(true);
+    return m_allowGasPhase || m_iState == WATER_SUPERCRIT || m_iState == WATER_LIQUID
+           || m_iState == WATER_UNSTABLELIQUID;
 }
 
 double PDSS_Water::thermalExpansionCoeff() const

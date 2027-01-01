@@ -154,6 +154,10 @@ public:
     //! @}
 
 private:
+    //! Update #m_iState from the current temperature and density of #m_sub.
+    //! @returns `true` if the state is liquid or supercritical, or if gas is allowed
+    bool isValidState();
+
     //! Pointer to the WaterPropsIAPWS object, which does the actual calculations
     //! for the real equation of state
     /*!

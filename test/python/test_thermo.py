@@ -2120,6 +2120,18 @@ def test_cubic_solver_near_repeated_root(T, P):
             == approx(P, rel=1e-8))
     assert gas.P == approx(P, rel=1e-8)
 
+@pytest.mark.parametrize("T_hot", [650, 1000, 3000])
+@pytest.mark.parametrize("T, P", [(280, 1e5), (350, 1e5), (500, 3e7)])
+def test_liquid_water_after_heating(T_hot, T, P):
+    # The density of liquid water should not depend on the previous state
+    phase = ct.Solution("HMW_NaCl.yaml", "NaCl_electrolyte_complex_shomate")
+    phase.TPX = T, P, "H2O(L):1"
+    density = phase.density
+    phase.TP = T_hot, P
+    phase.TP = T, P
+    assert phase.density == approx(density, rel=1e-8)
+
+
 def test_null_species_thermo():
     # Some species don't use a SpeciesThermoInterp object
     liq = ct.Solution('debye-huckel-all.yaml', 'debye-huckel-B-dot-ak-IAPWS')
