@@ -1775,7 +1775,6 @@ int VCS_SOLVE::vcs_recheck_deleted()
     for (size_t kspec = m_numSpeciesRdc; kspec < m_nsp; ++kspec) {
         size_t iph = m_phaseID[kspec];
         m_feSpecies_new[kspec] = (m_SSfeSpecies[kspec] + log(m_actCoeffSpecies_old[kspec])
-                                  - m_lnMnaughtSpecies[kspec]
                                   + m_chargeSpecies[kspec] * m_Faraday_dim * m_phasePhi[iph]);
     }
 
@@ -1855,7 +1854,7 @@ size_t VCS_SOLVE::vcs_add_all_deleted()
             if (!Vphase->m_singleSpecies) {
                 Vphase->sendToVCS_ActCoeff(VCS_STATECALC_NEW, m_actCoeffSpecies_new);
             }
-            m_feSpecies_new[kspec] = (m_SSfeSpecies[kspec] + log(m_actCoeffSpecies_new[kspec]) - m_lnMnaughtSpecies[kspec]
+            m_feSpecies_new[kspec] = (m_SSfeSpecies[kspec] + log(m_actCoeffSpecies_new[kspec])
                                       + m_chargeSpecies[kspec] * m_Faraday_dim * m_phasePhi[iph]);
         }
 
@@ -2770,7 +2769,7 @@ void VCS_SOLVE::vcs_dfe(const int stateCalc,
         }
         if ((m_speciesStatus[kspec] == VCS_SPECIES_ZEROEDMS) ||
                 (m_speciesStatus[kspec] == VCS_SPECIES_ZEROEDPHASE)) {
-            return m_SSfeSpecies[kspec] - m_lnMnaughtSpecies[kspec] + phiTerm;
+            return m_SSfeSpecies[kspec] + phiTerm;
         }
 
         double logTerm;
@@ -2779,12 +2778,12 @@ void VCS_SOLVE::vcs_dfe(const int stateCalc,
                 logTerm = log(actCoeff[kspec] * VCS_DELETE_MINORSPECIES_CUTOFF)
                     - tlogMoles[iphase];
             } else {
-                return m_SSfeSpecies[kspec] - m_lnMnaughtSpecies[kspec] + phiTerm;
+                return m_SSfeSpecies[kspec] + phiTerm;
             }
         } else {
             logTerm = log(actCoeff[kspec] * molNum[kspec]) - tlogMoles[iphase];
         }
-        return m_SSfeSpecies[kspec] + logTerm - m_lnMnaughtSpecies[kspec] + phiTerm;
+        return m_SSfeSpecies[kspec] + logTerm + phiTerm;
     };
 
     // ALL SPECIES, OR COMPONENTS
@@ -3179,11 +3178,8 @@ void VCS_SOLVE::vcs_switch_pos(const bool ifunc, const size_t k1, const size_t k
     std::swap(m_phaseID[k1], m_phaseID[k2]);
     std::swap(m_speciesMapIndex[k1], m_speciesMapIndex[k2]);
     std::swap(m_speciesLocalPhaseIndex[k1], m_speciesLocalPhaseIndex[k2]);
-    std::swap(m_actConventionSpecies[k1], m_actConventionSpecies[k2]);
-    std::swap(m_lnMnaughtSpecies[k1], m_lnMnaughtSpecies[k2]);
     std::swap(m_actCoeffSpecies_new[k1], m_actCoeffSpecies_new[k2]);
     std::swap(m_actCoeffSpecies_old[k1], m_actCoeffSpecies_old[k2]);
-    std::swap(m_wtSpecies[k1], m_wtSpecies[k2]);
     std::swap(m_chargeSpecies[k1], m_chargeSpecies[k2]);
     std::swap(m_PMVolumeSpecies[k1], m_PMVolumeSpecies[k2]);
 

@@ -102,12 +102,8 @@ VCS_SOLVE::VCS_SOLVE(MultiPhase* mphase, int printLvl) :
     m_speciesName.resize(m_nsp);
 
     // space for activity coefficients for all species. Set it equal to one.
-    m_actConventionSpecies.resize(m_nsp, 0);
-    m_phaseActConvention.resize(m_numPhases, 0);
-    m_lnMnaughtSpecies.resize(m_nsp, 0.0);
     m_actCoeffSpecies_new.resize(m_nsp, 1.0);
     m_actCoeffSpecies_old.resize(m_nsp, 1.0);
-    m_wtSpecies.resize(m_nsp, 0.0);
     m_chargeSpecies.resize(m_nsp, 0.0);
 
     // Phase Info
@@ -145,10 +141,6 @@ VCS_SOLVE::VCS_SOLVE(MultiPhase* mphase, int printLvl) :
         // Loop through each species in the current phase
         size_t nSpPhase = tPhase->nSpecies();
         for (size_t k = 0; k < nSpPhase; k++) {
-            // Obtain the molecular weight of the species from the
-            // ThermoPhase object
-            m_wtSpecies[kT] = tPhase->molecularWeight(k);
-
             // Obtain the charges of the species from the ThermoPhase object
             m_chargeSpecies[kT] = tPhase->charge(k);
 
@@ -299,28 +291,6 @@ VCS_SOLVE::VCS_SOLVE(MultiPhase* mphase, int printLvl) :
     for (size_t i = 0; i < m_nsp; i++) {
         m_speciesName[i] = m_mix->speciesName(i);
     }
-
-    // Specify the Activity Convention information
-    for (size_t iph = 0; iph < m_numPhases; iph++) {
-        vcs_VolPhase* Vphase = m_VolPhaseList[iph].get();
-        m_phaseActConvention[iph] = Vphase->p_activityConvention;
-        if (Vphase->p_activityConvention != 0) {
-            // We assume here that species 0 is the solvent. The solvent isn't
-            // on a unity activity basis The activity for the solvent assumes
-            // that the it goes to one as the species mole fraction goes to one;
-            // that is, it's really on a molarity framework. So
-            // SpecLnMnaught[iSolvent] = 0.0, and the loop below starts at 1,
-            // not 0.
-            size_t iSolvent = Vphase->spGlobalIndexVCS(0);
-            double mnaught = m_wtSpecies[iSolvent] / 1000.;
-            for (size_t k = 1; k < Vphase->nSpecies(); k++) {
-                size_t kspec = Vphase->spGlobalIndexVCS(k);
-                m_actConventionSpecies[kspec] = Vphase->p_activityConvention;
-                m_lnMnaughtSpecies[kspec] = log(mnaught);
-            }
-        }
-    }
-
 }
 
 VCS_SOLVE::~VCS_SOLVE()
@@ -1706,7 +1676,7 @@ void VCS_SOLVE::vcs_report(int iconv)
 
     plogf("\t\t(RT = %g J/kmol)\n", GasConstant * m_temperature);
     plogf("    Name        TKMoles     StandStateChemPot   "
-          "   ln(AC)       ln(X_i)      |   F z_i phi   |    ChemPot    | (-lnMnaught)");
+          "   ln(AC)       ln(X_i)      |   F z_i phi   |    ChemPot    ");
     plogf("|  (MolNum ChemPot)|");
     writeline('-', 147, true, true);
     for (size_t i = 0; i < m_nsp; ++i) {
@@ -1728,25 +1698,19 @@ void VCS_SOLVE::vcs_report(int iconv)
                 lx = log(tmp) - log(tpmoles);
             } else {
                 lx = m_feSpecies_old[j] - m_SSfeSpecies[j]
-                     - log(m_actCoeffSpecies_old[j]) + m_lnMnaughtSpecies[j];
+                     - log(m_actCoeffSpecies_old[j]);
             }
         }
         plogf("%14.7E  |", lx);
         plogf("%14.7E | ", eContrib);
         double tmp = m_SSfeSpecies[j] + log(m_actCoeffSpecies_old[j])
-                     + lx - m_lnMnaughtSpecies[j] + eContrib;
+                     + lx + eContrib;
         if (fabs(m_feSpecies_old[j] - tmp) > 1.0E-7) {
             throw CanteraError("VCS_SOLVE::vcs_report",
                                "we have a problem - doesn't add up");
         }
         plogf(" %12.4E |", m_feSpecies_old[j]);
-        if (m_lnMnaughtSpecies[j] != 0.0) {
-            plogf("(%11.5E)", - m_lnMnaughtSpecies[j]);
-        } else {
-            plogf("             ");
-        }
-
-        plogf("|  %20.9E |", m_feSpecies_old[j] * m_molNumSpecies_old[j]);
+        plogf("  %20.9E |", m_feSpecies_old[j] * m_molNumSpecies_old[j]);
         plogf("\n");
     }
     for (size_t i = 0; i < 125; i++) {

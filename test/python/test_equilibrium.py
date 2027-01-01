@@ -833,3 +833,48 @@ def test_excluded_species_TP_polyatomic(solver):
     # Element abundances must be conserved despite the excluded liquid water
     assert [mix.element_moles(e) for e in elements] == approx(elements_before, rel=1e-7)
     assert_at_equilibrium(mix)
+
+
+class TestElectrolytes:
+    """Aqueous solutions on the molality scale in equilibrium with gas and solid NaCl"""
+    def make_mixture(self, brine, X_gas, moles, T=298.15):
+        species = {S.name: S for S in ct.Species.list_from_file("nasa_gas.yaml")}
+        gas = ct.Solution(thermo="ideal-gas",
+                          species=[species[name] for name in ("N2", "H2O", "HCL")])
+        gas.TPX = T, ct.one_atm, X_gas
+        salt = ct.Solution("NaCl_Solid.yaml", "NaCl(S)")
+        mix = ct.Mixture(list(zip((gas, brine, salt), moles)))
+        mix.T = T
+        mix.P = ct.one_atm
+        return mix
+
+    @pytest.mark.parametrize("solver", ["vcs", "gibbs"])
+    def test_salt_solubility(self, solver):
+        brine = ct.Solution("HMW_NaCl.yaml", "NaCl_electrolyte_complex_shomate")
+        brine.X = {"H2O(L)": 1.0}
+        mix = self.make_mixture(brine, "N2:1", (0.1, 2, 5))
+        mix.equilibrate("TP", solver=solver, rtol=1e-6)
+        molality = brine["Na+"].X[0] / (brine["H2O(L)"].X[0] * 0.01801528)
+        # Value from Silvester and Pitzer (1977), J. Phys. Chem. 81:1822
+        assert molality == approx(6.146, rel=0.01)
+
+        RT = ct.gas_constant * mix.T
+        mu = dict(zip(mix.species_names, mix.chemical_potentials / RT))
+        assert mu["Na+"] + mu["Cl-"] == approx(mu["NaCl(S)"], abs=1e-6)
+        assert mu["H+"] + mu["OH-"] == approx(mu["H2O(L)"], abs=1e-6)
+        assert mu["H2O"] == approx(mu["H2O(L)"], abs=1e-6)
+
+    @pytest.mark.parametrize("infile, name", [
+        ("IdealMolalSolnPhaseExample.yaml", "NaCl_electrolyte"),
+        ("debye-huckel-all.yaml", "debye-huckel-B-dot-ak"),
+        ("thermo-models.yaml", "HMW-NaCl-HKFT"),
+    ])
+    def test_solver_comparison(self, infile, name):
+        brine = ct.Solution(infile, name)
+        moles = []
+        for solver in ("vcs", "gibbs"):
+            brine.X = {"H2O(L)": 0.9, "Na+": 0.05, "Cl-": 0.05}
+            mix = self.make_mixture(brine, "N2:1, H2O:0.01, HCL:0.01", (1, 1, 0))
+            mix.equilibrate("TP", solver=solver)
+            moles.append(mix.species_moles)
+        assert moles[0] == approx(moles[1], rel=1e-4, abs=1e-7)

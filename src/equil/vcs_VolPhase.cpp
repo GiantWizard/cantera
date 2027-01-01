@@ -39,8 +39,6 @@ vcs_VolPhase::vcs_VolPhase(VCS_SOLVE* owningSolverObject,
     m_singleSpecies = (m_numSpecies == 1);
     m_phiVarIndex = npos;
 
-    p_activityConvention = thermoPhase->activityConvention();
-
     IndSpecies.assign(m_numSpecies, npos);
     Xmol_.assign(m_numSpecies, 0.0);
     creationMoleNumbers_.assign(m_numSpecies, 0.0);
@@ -93,7 +91,10 @@ vcs_VolPhase::vcs_VolPhase(VCS_SOLVE* owningSolverObject,
     creationMoleNumbers_ = Xmol_;
     _updateMoleFractionDependencies();
 
-    m_isIdealSoln = m_singleSpecies ? true : TP_ptr->isIdeal();
+    // Ideal solutions on the molality scale have molar-based activity coefficients that
+    // depend on the composition
+    m_isIdealSoln = m_singleSpecies
+        || (TP_ptr->isIdeal() && TP_ptr->activityConvention() == cAC_CONVENTION_MOLAR);
 }
 
 void vcs_VolPhase::elemResize(const size_t numElemConstraints)

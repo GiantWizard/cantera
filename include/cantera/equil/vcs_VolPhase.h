@@ -469,14 +469,6 @@ public:
      */
     size_t ChargeNeutralityElement = npos;
 
-    //! Convention for the activity formulation
-    /*!
-     *  * 0 = molar based activities (default)
-     *  * 1 = Molality based activities, mu = mu_0 + ln a_molality. Standard
-     *    state is based on unity molality
-     */
-    int p_activityConvention = 0;
-
 private:
     //! Number of element constraints within the problem
     /*!

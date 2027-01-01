@@ -1189,31 +1189,6 @@ public:
     //! Array of Phase Structures. Length = number of phases.
     vector<unique_ptr<vcs_VolPhase>> m_VolPhaseList;
 
-    //! specifies the activity convention of the phase containing the species
-    /*!
-     *  * 0 = molar based
-     *  * 1 = molality based
-     *
-     * length = number of species
-     */
-    vector<int> m_actConventionSpecies;
-
-    //! specifies the activity convention of the phase.
-    /*!
-     *  * 0 = molar based
-     *  * 1 = molality based
-     *
-     * length = number of phases
-     */
-    vector<int> m_phaseActConvention;
-
-    //! specifies the ln(Mnaught) used to calculate the chemical potentials
-    /*!
-     * For molar based activity conventions this will be equal to 0.0.
-     * length = number of species.
-     */
-    vector<double> m_lnMnaughtSpecies;
-
     //! Molar-based Activity Coefficients for Species.
     //! Length = number of species
     vector<double> m_actCoeffSpecies_new;
@@ -1234,14 +1209,6 @@ public:
      * It is not swapped wrt species.
      */
     Array2D m_np_dLnActCoeffdMolNum;
-
-    //! Molecular weight of each species
-    /*!
-     * units = kg/kmol. length = number of species.
-     *
-     * note: this is a candidate for removal. I don't think we use it.
-     */
-    vector<double> m_wtSpecies;
 
     //! Charge of each species. Length = number of species.
     vector<double> m_chargeSpecies;
